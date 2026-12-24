@@ -1,0 +1,105 @@
+
+name: HORJE Free Background Removal
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_url:
+        description: Direct HTTPS image URL
+        required: true
+        type: string
+      model:
+        description: BiRefNet model
+        required: true
+        type: choice
+        options:
+          - birefnet-general
+          - birefnet-portrait
+          - birefnet-general-lite
+        default: birefnet-general
+
+permissions:
+  contents: read
+
+jobs:
+  remove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install
+        run: pip install "rembg[cpu]" Pillow
+
+      - name: Download image
+        env:
+          IMAGE_URL: ${{ inputs.image_url }}
+        run: |
+          python - <<'PY'
+          import os
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlparse
+
+          url = os.environ["IMAGE_URL"]
+          if urlparse(url).scheme != "https":
+              raise SystemExit("HTTPS URL required")
+
+          req = Request(url, headers={"User-Agent": "HORJE"})
+          with urlopen(req, timeout=30) as r:
+              if r.headers.get_content_type() not in (
+                  "image/jpeg", "image/png", "image/webp"
+              ):
+                  raise SystemExit("Unsupported image")
+              data = r.read(15 * 1024 * 1024 + 1)
+
+          if len(data) > 15 * 1024 * 1024:
+              raise SystemExit("Image exceeds 15 MB")
+
+          open("input-image", "wb").write(data)
+          PY
+
+      - name: Process with BiRefNet
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          python - <<'PY'
+          import os
+          from PIL import Image
+          from rembg import new_session, remove
+
+          model = os.environ["MODEL"]
+          allowed = {
+              "birefnet-general",
+              "birefnet-portrait",
+              "birefnet-general-lite"
+          }
+          if model not in allowed:
+              raise SystemExit("Invalid model")
+
+          with Image.open("input-image") as im:
+              im.verify()
+
+          with Image.open("input-image") as im:
+              image = im.convert("RGBA")
+              image.thumbnail((2048, 2048))
+
+          session = new_session(model)
+          result = remove(image, session=session)
+          result.save("horje-result.png", format="PNG")
+          print("SUCCESS", result.size)
+          PY
+
+      - name: Save output
+        uses: actions/upload-artifact@v4
+        with:
+          name: HORJE-Background-Removed
+          path: horje-result.png
+          retention-days: 2
