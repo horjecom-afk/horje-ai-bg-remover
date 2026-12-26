@@ -1,3 +1,4 @@
+
 name: HORJE AI Background Removal
 
 run-name: HORJE BG Removal ${{ inputs.request_id }}
@@ -9,36 +10,20 @@ on:
         description: Public HTTPS URL of the temporary source image
         required: true
         type: string
-      model:
-        description: BiRefNet model
-        required: true
-        type: choice
-        options:
-          - birefnet-general
-          - birefnet-portrait
-          - birefnet-general-lite
       request_id:
-        description: Unique request identifier supplied by the website
+        description: Unique request identifier
         required: true
         type: string
-      refinement:
-        description: Edge refinement mode
-        required: false
-        type: choice
-        options:
-          - off
-          - balanced
-          - fine
-        default: balanced
 
 permissions:
   contents: read
 
 jobs:
   remove-background:
-    name: Remove image background
+    name: BiRefNet General - Fine
     runs-on: ubuntu-latest
     timeout-minutes: 12
+
     steps:
       - name: Check out workflow repository
         uses: actions/checkout@v4
@@ -49,17 +34,15 @@ jobs:
           python-version: '3.11'
           cache: pip
 
-      - name: Install CPU processing dependencies
+      - name: Install AI dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0"
 
-      - name: Download input and remove background
+      - name: Remove background using fixed BiRefNet General
         env:
           INPUT_IMAGE_URL: ${{ inputs.image_url }}
-          REQUESTED_MODEL: ${{ inputs.model }}
           REQUEST_ID: ${{ inputs.request_id }}
-          REFINEMENT: ${{ inputs.refinement || 'balanced' }}
           OPENBLAS_NUM_THREADS: '1'
           OMP_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
@@ -72,64 +55,69 @@ jobs:
           from rembg import new_session, remove
 
           url = os.environ["INPUT_IMAGE_URL"].strip()
-          model = os.environ["REQUESTED_MODEL"].strip()
-          refinement = os.environ.get("REFINEMENT", "balanced").strip().lower()
-          allowed = {
-              "birefnet-general",
-              "birefnet-portrait",
-              "birefnet-general-lite",
-          }
-          if model not in allowed:
-              raise SystemExit("Unsupported model requested.")
-          if refinement not in {"off", "balanced", "fine"}:
-              refinement = "balanced"
 
           req = urllib.request.Request(
               url,
               headers={"User-Agent": "HORJE-AI-Background-Remover/1.0"},
           )
+
           with urllib.request.urlopen(req, timeout=60) as response:
               data = response.read(25 * 1024 * 1024 + 1)
+
           if not data or len(data) > 25 * 1024 * 1024:
-              raise SystemExit("Input image is empty or exceeds 25 MB.")
+              raise SystemExit("Invalid image or image exceeds 25 MB.")
 
           Image.MAX_IMAGE_PIXELS = 40_000_000
+
           with Image.open(io.BytesIO(data)) as source:
               source = ImageOps.exif_transpose(source)
               if source.width * source.height > 40_000_000:
-                  raise SystemExit("Input image exceeds 40 megapixels.")
+                  raise SystemExit("Image exceeds 40 megapixels.")
               image = source.convert("RGB")
+
           longest = max(image.size)
           if longest > 1600:
               ratio = 1600 / float(longest)
               image = image.resize(
-                  (max(1, round(image.width * ratio)),
-                   max(1, round(image.height * ratio))),
+                  (
+                      max(1, round(image.width * ratio)),
+                      max(1, round(image.height * ratio)),
+                  ),
                   Image.Resampling.LANCZOS,
               )
 
-          print(f"Request: {os.environ['REQUEST_ID']}")
-          print(f"Model: {model}")
-          print(f"Refinement: {refinement}")
-          print(f"Input size: {image.size}")
-          print("Loading model session...")
-          session = new_session(model, providers=["CPUExecutionProvider"])
-          print("Running background removal...")
+          print("HORJE AI: BiRefNet General")
+          print("Edge Refinement: Fine")
+          print("Request:", os.environ["REQUEST_ID"])
+          print("Image size:", image.size)
+
+          session = new_session(
+              "birefnet-general",
+              providers=["CPUExecutionProvider"],
+          )
+
           result = remove(
               image,
               session=session,
-              alpha_matting=(refinement == "fine"),
+              alpha_matting=True,
               alpha_matting_foreground_threshold=240,
               alpha_matting_background_threshold=10,
               alpha_matting_erode_size=10,
           )
+
           result = result.convert("RGBA")
           os.makedirs("output", exist_ok=True)
-          result.save("output/horje-result.png", format="PNG", optimize=True)
-          print(f"Saved output/horje-result.png ({result.size})")
+          result.save(
+              "output/horje-result.png",
+              format="PNG",
+              optimize=True,
+          )
+
+          print("SUCCESS: Transparent PNG created.")
+          print("Output size:", result.size)
           PY
 
-      - name: Upload result artifact for the website
+      - name: Upload result artifact
         uses: actions/upload-artifact@v4
         with:
           name: HORJE-Background-Removed
