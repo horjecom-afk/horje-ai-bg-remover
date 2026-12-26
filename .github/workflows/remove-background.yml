@@ -1,11 +1,12 @@
+name: HORJE AI Background Removal
 
-name: HORJE Free Background Removal
+run-name: HORJE BG Removal ${{ inputs.request_id }}
 
 on:
   workflow_dispatch:
     inputs:
       image_url:
-        description: Direct HTTPS image URL
+        description: Public HTTPS URL of the temporary source image
         required: true
         type: string
       model:
@@ -16,90 +17,101 @@ on:
           - birefnet-general
           - birefnet-portrait
           - birefnet-general-lite
-        default: birefnet-general
+      request_id:
+        description: Unique request identifier supplied by the website
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  remove:
+  remove-background:
+    name: Remove image background
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      OMP_NUM_THREADS: "1"
-      OPENBLAS_NUM_THREADS: "1"
-
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out workflow repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: '3.11'
+          cache: pip
 
-      - name: Install
-        run: pip install "rembg[cpu]" Pillow
+      - name: Install CPU processing dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0"
 
-      - name: Download image
+      - name: Download input and remove background
         env:
-          IMAGE_URL: ${{ inputs.image_url }}
+          INPUT_IMAGE_URL: ${{ inputs.image_url }}
+          REQUESTED_MODEL: ${{ inputs.model }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          ORT_LOG_SEVERITY_LEVEL: '3'
         run: |
           python - <<'PY'
-          import os
-          from urllib.request import Request, urlopen
-          from urllib.parse import urlparse
-
-          url = os.environ["IMAGE_URL"]
-          if urlparse(url).scheme != "https":
-              raise SystemExit("HTTPS URL required")
-
-          req = Request(url, headers={"User-Agent": "HORJE"})
-          with urlopen(req, timeout=30) as r:
-              if r.headers.get_content_type() not in (
-                  "image/jpeg", "image/png", "image/webp"
-              ):
-                  raise SystemExit("Unsupported image")
-              data = r.read(15 * 1024 * 1024 + 1)
-
-          if len(data) > 15 * 1024 * 1024:
-              raise SystemExit("Image exceeds 15 MB")
-
-          open("input-image", "wb").write(data)
-          PY
-
-      - name: Process with BiRefNet
-        env:
-          MODEL: ${{ inputs.model }}
-        run: |
-          python - <<'PY'
-          import os
-          from PIL import Image
+          import io, os, sys, urllib.request
+          from PIL import Image, ImageOps
           from rembg import new_session, remove
 
-          model = os.environ["MODEL"]
+          url = os.environ["INPUT_IMAGE_URL"].strip()
+          model = os.environ["REQUESTED_MODEL"].strip()
           allowed = {
               "birefnet-general",
               "birefnet-portrait",
-              "birefnet-general-lite"
+              "birefnet-general-lite",
           }
           if model not in allowed:
-              raise SystemExit("Invalid model")
+              raise SystemExit("Unsupported model requested.")
 
-          with Image.open("input-image") as im:
-              im.verify()
+          req = urllib.request.Request(
+              url,
+              headers={"User-Agent": "HORJE-AI-Background-Remover/1.0"},
+          )
+          with urllib.request.urlopen(req, timeout=60) as response:
+              data = response.read(25 * 1024 * 1024 + 1)
+          if not data or len(data) > 25 * 1024 * 1024:
+              raise SystemExit("Input image is empty or exceeds 25 MB.")
 
-          with Image.open("input-image") as im:
-              image = im.convert("RGBA")
-              image.thumbnail((2048, 2048))
+          Image.MAX_IMAGE_PIXELS = 40_000_000
+          with Image.open(io.BytesIO(data)) as source:
+              source = ImageOps.exif_transpose(source)
+              if source.width * source.height > 40_000_000:
+                  raise SystemExit("Input image exceeds 40 megapixels.")
+              image = source.convert("RGB")
+          longest = max(image.size)
+          if longest > 1600:
+              ratio = 1600 / float(longest)
+              image = image.resize(
+                  (max(1, round(image.width * ratio)),
+                   max(1, round(image.height * ratio))),
+                  Image.Resampling.LANCZOS,
+              )
 
-          session = new_session(model)
-          result = remove(image, session=session)
-          result.save("horje-result.png", format="PNG")
-          print("SUCCESS", result.size)
+          print(f"Request: {os.environ['REQUEST_ID']}")
+          print(f"Model: {model}")
+          print(f"Input size: {image.size}")
+          print("Loading model session...")
+          session = new_session(model, providers=["CPUExecutionProvider"])
+          print("Running background removal...")
+          result = remove(image, session=session, alpha_matting=False)
+          result = result.convert("RGBA")
+          os.makedirs("output", exist_ok=True)
+          result.save("output/horje-result.png", format="PNG", optimize=True)
+          print(f"Saved output/horje-result.png ({result.size})")
           PY
 
-      - name: Save output
+      - name: Upload result artifact for the website
         uses: actions/upload-artifact@v4
         with:
           name: HORJE-Background-Removed
-          path: horje-result.png
-          retention-days: 2
+          path: output/horje-result.png
+          if-no-files-found: error
+          retention-days: 1
