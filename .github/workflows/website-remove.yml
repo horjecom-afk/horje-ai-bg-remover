@@ -1,0 +1,96 @@
+
+name: HORJE Website Background Removal
+
+on:
+  repository_dispatch:
+    types: [remove-background]
+
+permissions:
+  contents: read
+
+jobs:
+  remove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMBA_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          pip install "rembg[cpu]" Pillow requests
+
+      - name: Download uploaded image
+        env:
+          IMAGE_URL: ${{ github.event.client_payload.image_url }}
+        run: |
+          python - <<'PY'
+          import os
+          import requests
+          from urllib.parse import urlparse
+
+          url = os.environ["IMAGE_URL"]
+
+          if urlparse(url).scheme != "https":
+              raise SystemExit("HTTPS required")
+
+          r = requests.get(url, timeout=60)
+          r.raise_for_status()
+
+          if len(r.content) > 15 * 1024 * 1024:
+              raise SystemExit("Image too large")
+
+          with open("input-image", "wb") as f:
+              f.write(r.content)
+          PY
+
+      - name: Remove background
+        env:
+          MODEL: ${{ github.event.client_payload.model }}
+        run: |
+          python - <<'PY'
+          import os
+          from PIL import Image
+          from rembg import remove, new_session
+
+          allowed = [
+              "birefnet-general",
+              "birefnet-portrait",
+              "birefnet-general-lite"
+          ]
+
+          model = os.environ["MODEL"]
+
+          if model not in allowed:
+              raise SystemExit("Invalid model")
+
+          with Image.open("input-image") as im:
+              im = im.convert("RGBA")
+              im.thumbnail((2048, 2048))
+
+          session = new_session(model)
+          result = remove(im, session=session)
+          result.save("horje-result.png")
+
+          print("SUCCESS:", result.size)
+          PY
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: horje-result-${{ github.run_id }}
+          path: horje-result.png
+          retention-days: 1
