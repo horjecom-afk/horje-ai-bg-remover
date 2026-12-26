@@ -21,6 +21,15 @@ on:
         description: Unique request identifier supplied by the website
         required: true
         type: string
+      refinement:
+        description: Edge refinement mode
+        required: false
+        type: choice
+        options:
+          - off
+          - balanced
+          - fine
+        default: balanced
 
 permissions:
   contents: read
@@ -50,6 +59,7 @@ jobs:
           INPUT_IMAGE_URL: ${{ inputs.image_url }}
           REQUESTED_MODEL: ${{ inputs.model }}
           REQUEST_ID: ${{ inputs.request_id }}
+          REFINEMENT: ${{ inputs.refinement || 'balanced' }}
           OPENBLAS_NUM_THREADS: '1'
           OMP_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
@@ -57,12 +67,13 @@ jobs:
           ORT_LOG_SEVERITY_LEVEL: '3'
         run: |
           python - <<'PY'
-          import io, os, sys, urllib.request
+          import io, os, urllib.request
           from PIL import Image, ImageOps
           from rembg import new_session, remove
 
           url = os.environ["INPUT_IMAGE_URL"].strip()
           model = os.environ["REQUESTED_MODEL"].strip()
+          refinement = os.environ.get("REFINEMENT", "balanced").strip().lower()
           allowed = {
               "birefnet-general",
               "birefnet-portrait",
@@ -70,6 +81,8 @@ jobs:
           }
           if model not in allowed:
               raise SystemExit("Unsupported model requested.")
+          if refinement not in {"off", "balanced", "fine"}:
+              refinement = "balanced"
 
           req = urllib.request.Request(
               url,
@@ -97,11 +110,19 @@ jobs:
 
           print(f"Request: {os.environ['REQUEST_ID']}")
           print(f"Model: {model}")
+          print(f"Refinement: {refinement}")
           print(f"Input size: {image.size}")
           print("Loading model session...")
           session = new_session(model, providers=["CPUExecutionProvider"])
           print("Running background removal...")
-          result = remove(image, session=session, alpha_matting=False)
+          result = remove(
+              image,
+              session=session,
+              alpha_matting=(refinement == "fine"),
+              alpha_matting_foreground_threshold=240,
+              alpha_matting_background_threshold=10,
+              alpha_matting_erode_size=10,
+          )
           result = result.convert("RGBA")
           os.makedirs("output", exist_ok=True)
           result.save("output/horje-result.png", format="PNG", optimize=True)
