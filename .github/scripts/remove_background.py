@@ -1,12 +1,4 @@
-#!/usr/bin/env python3
-"""
-HORJE AI Background Removal — subject-first, BiRefNet-refined extraction.
-
-People mode: retain substantial, confidently detected people; discard tiny
-distant person fragments. Object mode: retain detected COCO objects except
-common support/furniture classes. BiRefNet supplies soft edge alpha; YOLO
-instance masks constrain which pixels may remain.
-"""
+import json
 import io
 import os
 import sys
@@ -19,12 +11,11 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/horje-yolo")
 
-from PIL import Image, ImageFilter, ImageOps
+import time
+import urllib.error
 import numpy as np
-import onnxruntime as ort
-from rembg import remove, new_session
-from ultralytics import YOLO
-
+from scipy import ndimage as nd
+from PIL import Image, ImageOps
 MAX_BYTES = 30 * 1024 * 1024
 MAX_PIXELS = 50_000_000
 MAX_SIDE = 2048
@@ -38,152 +29,169 @@ MODEL_MAP = {
 }
 REFINEMENTS = {"fine", "balanced", "off"}
 
-# COCO support objects commonly mistaken for the subject in cutout photos.
-SUPPORT_CLASSES = {13, 56, 57, 58, 59, 60}  # bench, chair, couch, plant, bed, dining table
+SUPPORT = {13, 56, 57, 59, 60}
 
 
-def download_input(url: str) -> bytes:
+def download_input(url):
     if not url.startswith("https://"):
-        raise ValueError("The input image URL must use HTTPS.")
-    req = urllib.request.Request(url, headers={"User-Agent": "HORJE-AI-Background-Remover/3.0"})
-    with urllib.request.urlopen(req, timeout=35) as response:
-        data = response.read(MAX_BYTES + 1)
-    if not data or len(data) > MAX_BYTES:
-        raise ValueError("Image is empty or exceeds the 30 MB limit.")
-    return data
+        raise ValueError("Expected an HTTPS image URL.")
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "HORJE-AI/4"})
+            with urllib.request.urlopen(req, timeout=35) as response:
+                data = response.read(MAX_BYTES + 1)
+            if not data or len(data) > MAX_BYTES:
+                raise ValueError("Empty image or over 30 MB.")
+            return data
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt == 2 or getattr(exc, "code", 500) in (400,401,403,404):
+                raise RuntimeError("Could not fetch signed image") from None
+            time.sleep(2 ** attempt)
 
 
-def prepare_image(data: bytes):
+def prepare_image(data):
     with Image.open(io.BytesIO(data)) as im:
-        im = ImageOps.exif_transpose(im)
         if im.width * im.height > MAX_PIXELS:
             raise ValueError("Image exceeds 50 megapixels.")
-        im.load()
-        original = im.convert("RGB")
-    original_size = original.size
-    if max(original.size) > MAX_SIDE:
-        ratio = MAX_SIDE / max(original.size)
-        original = original.resize(
-            (max(1, round(original.width * ratio)), max(1, round(original.height * ratio))),
-            Image.Resampling.LANCZOS,
-        )
-    return original, original_size
+        original = ImageOps.exif_transpose(im).convert("RGBA")
+    small = original.copy()
+    small.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
+    image = Image.new("RGB", small.size, "white")
+    image.paste(small, mask=small.getchannel("A"))
+    return image, original
 
 
-def get_birefnet_mask(image: Image.Image, model_name: str) -> Image.Image:
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 1
-    opts.inter_op_num_threads = 1
-    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    opts.log_severity_level = 3
-    session = new_session(model_name, providers=["CPUExecutionProvider"], sess_options=opts)
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    result = remove(buf.getvalue(), session=session)
-    with Image.open(io.BytesIO(result)) as cutout:
-        return cutout.convert("RGBA").getchannel("A").copy()
+def predict(image, name):
+    from rembg import remove, new_session
+    session = new_session(name, providers=["CPUExecutionProvider"])
+    mask = remove(image, session=session, only_mask=True, post_process_mask=False)
+    return np.asarray(mask.convert("L").resize(image.size), dtype=np.float32) / 255
 
 
-def _mask_array(mask_data, width, height):
-    mask = Image.fromarray((mask_data > 0.45).astype(np.uint8) * 255, mode="L")
-    if mask.size != (width, height):
-        mask = mask.resize((width, height), Image.Resampling.NEAREST)
-    return np.asarray(mask, dtype=np.uint8)
+def detect(image):
+    from ultralytics import YOLO
+    result = YOLO("yolov8s-seg.pt").predict(
+        source=image, imgsz=1024, conf=.24, iou=.55, device="cpu",
+        verbose=False, retina_masks=True, max_det=48)[0]
+    if result.masks is None:
+        return []
+    return [(int(c), float(q), m.cpu().numpy() > .5)
+            for c, q, m in zip(result.boxes.cls, result.boxes.conf, result.masks.data)]
 
 
-def get_subject_mask(image: Image.Image):
-    """Return selected instance masks. Reject tiny distant people/noise."""
-    detector = YOLO("yolov8n-seg.pt")
-    result = detector.predict(
-        source=image, imgsz=640, conf=0.28, iou=0.50, device="cpu",
-        verbose=False, retina_masks=True, max_det=100,
-    )[0]
-    if result.masks is None or result.boxes is None or len(result.boxes) == 0:
-        return None, "birefnet-fallback"
-
-    classes = result.boxes.cls.cpu().numpy().astype(int)
-    confidences = result.boxes.conf.cpu().numpy()
-    masks = result.masks.data.cpu().numpy()
-    h, w = image.height, image.width
-    image_area = float(w * h)
-
-    candidates = []
-    for i, cls_id in enumerate(classes):
-        area_mask = _mask_array(masks[i], w, h)
-        area = int(np.count_nonzero(area_mask))
-        if area < max(120, int(image_area * 0.001)):
-            continue
-        candidates.append((i, int(cls_id), float(confidences[i]), area, area_mask))
-
-    people = [c for c in candidates if c[1] == 0 and c[2] >= 0.28]
+def select(items, shape):
+    h, w = shape
+    candidates = [(c,q,m,int(m.sum())) for c,q,m in items if m.shape == shape]
+    people = [v for v in candidates if v[0] == 0 and v[1] >= .29 and v[3] >= h*w*.001]
+    chosen = []
     if people:
-        # A very small distant person/isolated pair of legs should not be
-        # treated as part of the foreground group. Keep smaller children too.
-        largest = max(p[3] for p in people)
-        selected = [p for p in people if p[3] >= max(image_area * 0.004, largest * 0.045)]
-        mode = "all-people-filtered"
+        largest = max(v[3] for v in people)
+        for _, q, mask, size in people:
+            rows = np.flatnonzero(mask.any(axis=1))
+            # Suppress small cropped bystanders above a much larger group.
+            if size < largest*.12 and rows[-1] < .22*h and rows[0] < .06*h:
+                continue
+            if size >= largest*.025 or q >= .77:
+                chosen.append(mask)
     else:
-        objects = [c for c in candidates if c[1] not in SUPPORT_CLASSES and c[2] >= 0.30]
-        if not objects:
-            return None, "birefnet-fallback"
-        # Keep multiple meaningful objects while excluding tiny detections.
-        largest = max(o[3] for o in objects)
-        selected = [o for o in objects if o[3] >= max(image_area * 0.0015, largest * 0.025)]
-        mode = "detected-objects-filtered"
-
-    if not selected:
-        return None, "birefnet-fallback"
-
-    union = np.zeros((h, w), dtype=np.uint8)
-    for item in selected:
-        union = np.maximum(union, item[4])
-    mask = Image.fromarray(union, mode="L")
-
-    # Close pinholes and smooth single-pixel segmentation defects without
-    # expanding the mask enough to reintroduce furniture.
-    mask = mask.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
-    return mask, mode
+        objects = [v for v in candidates if v[0] not in SUPPORT and v[1] >= .32 and v[3] >= h*w*.001]
+        if objects:
+            largest = max(v[3] for v in objects)
+            chosen = [v[2] for v in objects if v[3] >= largest*.12]
+    subject = np.logical_or.reduce(chosen) if chosen else None
+    support = np.zeros(shape, bool)
+    for c,q,m,size in candidates:
+        if c in SUPPORT:
+            support |= m
+    if subject is None:
+        return None, support, "general"
+    print("Selected instances:", len(chosen))
+    return subject, support, "people" if people else "objects"
 
 
-def make_output(image: Image.Image, original_size, model_name: str, refinement: str):
-    birefnet_alpha = get_birefnet_mask(image, model_name)
-    subject_mask, mode = get_subject_mask(image)
+def clean(alpha, people, refinement):
+    # Label opaque regions and preserve feathering around retained regions.
+    labels, count = nd.label(alpha > .12, np.ones((3,3)))
+    if not count:
+        return alpha
+    sizes = np.bincount(labels.ravel())
+    largest = sizes[1:].max()
+    keep = sizes >= min(largest, max(3, largest*(.001 if people else .000025)))
+    keep[0] = False
+    if people:
+        h = alpha.shape[0]
+        for i, bounds in enumerate(nd.find_objects(labels), 1):
+            if bounds[0].stop < .22*h and sizes[i] < largest*.03 and bounds[0].start < .06*h:
+                keep[i] = False
+    out = alpha * nd.binary_dilation(keep[labels], iterations=2)
+    if refinement != "off":
+        # Smooth only the transition, retaining partially transparent hair.
+        out = nd.gaussian_filter(out, .55 if refinement == "fine" else .75)
+    out[out < .022] = 0
+    out[out > .985] = 1
+    return out
 
-    if subject_mask is None:
-        final_alpha = birefnet_alpha
-    else:
-        # Use instance masks as a strict subject boundary and BiRefNet for
-        # soft edges. The previous max(core * 0.92) filled unwanted regions
-        # and created leaks; only the eroded interior is forced opaque now.
-        dilation = 5 if refinement == "fine" else (3 if refinement == "balanced" else 1)
-        allowed = subject_mask.filter(ImageFilter.MaxFilter(dilation))
-        interior = subject_mask.filter(ImageFilter.MinFilter(3))
 
-        a = np.asarray(birefnet_alpha, dtype=np.float32) / 255.0
-        gate = np.asarray(allowed, dtype=np.float32) / 255.0
-        core = np.asarray(interior, dtype=np.float32) / 255.0
-
-        final = a * gate
-        final = np.maximum(final, core * 0.88)
-        final = np.clip(final, 0.0, 1.0)
-        final_alpha = Image.fromarray(np.uint8(np.round(final * 255)), mode="L")
-
+def combine(base, subject, support, mode, refinement, portrait=None):
+    if subject is None:
+        # An unrecognised product may be sitting on a recognised table.
+        # Keep furniture itself if it is the only salient object.
+        if support is not None and support.any():
+            visible = base > .55
+            other = visible & ~nd.binary_dilation(support, iterations=3)
+            if other.sum() > .35 * visible.sum() and visible[support].sum() > .04 * visible.sum():
+                base = base * ~support
+        return clean(base, False, refinement)
+    radius = max(1, round(max(base.shape)/512))
     if refinement == "fine":
-        final_alpha = final_alpha.filter(ImageFilter.GaussianBlur(0.30))
-    elif refinement == "balanced":
-        final_alpha = final_alpha.filter(ImageFilter.GaussianBlur(0.45))
+        radius *= 2
+    elif refinement == "off":
+        radius = 1
+    core = nd.binary_erosion(subject, iterations=radius, border_value=1)
+    allow = nd.binary_dilation(subject, iterations=radius)
+    allow &= ~support | core
+    if portrait is not None:
+        # Independent portrait evidence can recover people missed by saliency.
+        # Reduce uncertain outer pixels without forcing opaque interiors.
+        base = np.maximum(portrait, base*np.where(core, .96, .38)).astype(np.float32)
+        allow |= (portrait > .65) & ~support & nd.binary_dilation(subject, iterations=radius*3)
+    mask = base * nd.gaussian_filter(allow.astype(np.float32), .8)
+    if not (mask > .12).any():
+        if mode == "objects":
+            return clean(base, False, refinement)
+        raise ValueError("No overlapping person pixels in segmentation masks.")
+    return clean(mask, mode == "people", refinement)
 
-    rgba = image.convert("RGBA")
-    rgba.putalpha(final_alpha)
-    if rgba.size != original_size:
-        rgba = rgba.resize(original_size, Image.Resampling.LANCZOS)
-    rgba.save(OUT, format="PNG", optimize=True)
+
+def make_output(image, original, model_name, refinement):
+    subject, support, mode = select(detect(image), (image.height, image.width))
+    if mode != "people" and model_name == "birefnet-portrait":
+        model_name = "birefnet-general"
+    base = predict(image, model_name)
+    portrait = None
+    if mode == "people" and model_name != "birefnet-portrait":
+        try:
+            portrait = predict(image, "birefnet-portrait")
+        except Exception as exc:
+            print("Portrait pass unavailable, using general mask:", type(exc).__name__)
+    alpha = combine(base, subject, support, mode, refinement, portrait)
+    mask = Image.fromarray(np.uint8(np.rint(alpha*255))).resize(original.size, Image.Resampling.BICUBIC)
+    from PIL import ImageChops
+    mask = ImageChops.darker(mask, original.getchannel("A"))
+    if not mask.getbbox():
+        raise ValueError("No visible subject found.")
+    original.putalpha(mask)
+    # Do not leave the source background recoverable under fully clear pixels.
+    original.paste((0,0,0,0), mask=mask.point(lambda a: 255 if a == 0 else 0))
+    original.save(OUT, format="PNG", compress_level=5)
     return mode
 
 
 def main():
     url = os.environ.get("INPUT_IMAGE_URL", "").strip()
+    if not url and os.environ.get("GITHUB_EVENT_PATH"):
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        url = event["inputs"]["image_url"].strip()
     request_id = os.environ.get("REQUEST_ID", "unknown").strip()
     model = os.environ.get("MODEL_NAME", "birefnet-general").strip()
     refinement = os.environ.get("REFINEMENT", "fine").strip().lower()
@@ -194,12 +202,12 @@ def main():
     if not url:
         raise ValueError("INPUT_IMAGE_URL is missing.")
 
-    print(f"HORJE subject extraction starting; request={request_id}")
+    print(f"HORJE v4 subject extraction starting; request={request_id}")
     data = download_input(url)
-    image, original_size = prepare_image(data)
-    mode = make_output(image, original_size, MODEL_MAP[model], refinement)
+    image, original = prepare_image(data)
+    mode = make_output(image, original, MODEL_MAP[model], refinement)
     print(f"Extraction mode: {mode}")
-    print(f"Input dimensions: {original_size[0]}x{original_size[1]}")
+    print(f"Input dimensions: {original.width}x{original.height}")
     print(f"Output: {OUT} ({OUT.stat().st_size} bytes)")
     print("Completed.")
 
