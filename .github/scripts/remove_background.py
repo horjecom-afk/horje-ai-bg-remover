@@ -163,103 +163,6 @@ def combine(base, subject, support, mode, refinement, portrait=None):
     return clean(mask, mode == "people", refinement)
 
 
-def refine_people(image, alpha, refinement, support=None):
-    """Reclassify uncertain edges using nearby foreground/background samples."""
-    from scipy.spatial import cKDTree
-    rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
-    size = max(alpha.shape)
-    unit = max(.35, size / 1024)
-    strong = alpha > .68
-    if min(alpha.shape) < 48 or not strong.any() or strong.all():
-        return alpha
-    inside = nd.distance_transform_edt(strong)
-    outside = nd.distance_transform_edt(~strong)
-    # Close only to identify narrow missing sections. Never paint a closing
-    # directly into the output because real gaps must remain transparent.
-    span = 2 * round(32*unit) + 1
-    bridge = nd.minimum_filter(nd.maximum_filter(strong, span), span)
-    repair = ~strong & (outside < 31*unit)
-    # Furniture can overlap a real silhouette. Require stronger evidence there.
-    fg = (inside > 13*unit) & (inside < 50*unit)
-    bg = (outside > 32*unit) & (outside < 60*unit)
-
-    if fg.sum() < 30 or bg.sum() < 30:
-        return alpha
-    band = ((alpha > .005) & (inside <= 14*unit)) | repair
-    if not band.any():
-        return alpha
-
-    def features(mask):
-        y,x = np.nonzero(mask)
-        colors = rgb[y,x]
-        # Chroma improves separation of coloured backgrounds in shadow.
-        chroma = colors - colors.mean(axis=1,keepdims=True)
-        return np.column_stack((colors + .55*chroma, y*.73/unit,x*.73/unit))
-
-    samples = features(band)
-    def nearest(mask):
-        tree = cKDTree(features(mask)[::max(1,round(unit*9))])
-        return tree.query(samples, k=1, eps=.08)[0]
-    f, b = nearest(fg), nearest(bg)
-    # Check for repeated background colours in the outer band.
-    common = cKDTree(features(bg)[::7,:3]).query(samples[:,:3],eps=.1)[0]
-    near = nearest((alpha>.87) & (inside > 2*unit) & (inside < 32*unit))
-    old = alpha[band]
-    new = old.copy()
-    # Only suppress a pixel when the estimated background wins clearly.
-    remove = np.clip((f - 1.35*b - 7)/14,0,1) * np.clip((60-b)/25,0,1)
-    # Compare against an extended set of nearby person samples before removal.
-    remove *= np.clip((near-12)/10,0,1) + (common < 10)
-    remove = np.maximum(remove, np.clip((f-2*common-30)/20,0,1) * (common<12) * (b<54))
-    remove = np.minimum(remove,1)
-    new *= 1-remove
-    f = near
-    recover = np.clip((b - 1.25*f - 12)/16,0,1) * np.clip((48-f)/20,0,1)
-    recover *= np.clip((common-8)/12,0,1)
-    new = np.maximum(new, recover * repair[band])
-    # Background colours repeated over a large surface may also show up in
-    # tight gaps, where no local background seed was available.
-    palette = features((outside > 5*unit) & (outside < 80*unit))[::6,:3]
-    def frequency(colors):
-        # Count support for each colour cell, including adjacent shades.
-        ix = np.clip(np.floor((colors+128)/16).astype(int),0,31)
-        return tuple(ix.T)
-    hist = np.zeros((32,32,32))
-    np.add.at(hist, frequency(palette), 1)
-    counts = nd.uniform_filter(hist,3,mode="constant")[frequency(samples[:,:3])]*27
-    repeated = (counts > len(palette)*.009) & (np.ptp(samples[:,:3],axis=1)>64)
-    distant = nearest((inside>27*unit) & (inside<48*unit)) if inside.max()>28*unit else near
-    # Restore compact breaks with foreground evidence from opposing sides.
-    # Similar dark hair and fabric frequently have low global colour contrast.
-    reach = round(48*unit)
-    above = nd.maximum_filter1d(strong, 2*reach+1, axis=0, origin=reach,mode='constant')
-    below = nd.maximum_filter1d(strong, 2*reach+1, axis=0, origin=-reach,mode='constant')
-    left = nd.maximum_filter1d(strong, 2*reach+1, axis=1, origin=reach,mode='constant')
-    right = nd.maximum_filter1d(strong, 2*reach+1, axis=1, origin=-reach,mode='constant')
-    enclosed = ((above & below) | (left & right))[band]
-    close = repair[band] & (enclosed | (bridge[band] & (b>30))) & (near < 28) & (b > near*.8)
-    # Let matching fabric continue a short way past the end of a gap.
-    anchor = np.zeros_like(strong)
-    anchor[band] = close & enclosed & (outside[band] > 9*unit)
-    continuation = nd.maximum_filter(anchor, 2*round(unit*20)+1)[band]
-    close |= continuation & (near < 33) & (b > near*.72)
-    new[close] = 1
-    if support is not None:
-        new[support[band] & ~close & (old < .5)] = 0
-    new[repeated & (distant > 71)] = 0
-    result = alpha.copy()
-    result[band] = new
-    tight = nd.minimum_filter(nd.maximum_filter(result,5),5)
-    result = np.maximum(result, tight * repair)
-    # Fill very small internal pinholes only.
-    filled = nd.binary_fill_holes(result > .75)
-    holes, n = nd.label(filled & (result <= .75))
-    if n:
-        counts = np.bincount(holes.ravel())
-        result[(holes>0) & (counts[holes] <= 85*unit*unit)] = 1
-    return clean(result, True, refinement)
-
-
 def make_output(image, original, model_name, refinement):
     subject, support, mode = select(detect(image), (image.height, image.width))
     if mode != "people" and model_name == "birefnet-portrait":
@@ -272,14 +175,6 @@ def make_output(image, original, model_name, refinement):
         except Exception as exc:
             print("Portrait pass unavailable, using general mask:", type(exc).__name__)
     alpha = combine(base, subject, support, mode, refinement, portrait)
-    if mode == "people" and refinement != "off":
-        print("HORJE v5: refining people with local colour samples", flush=True)
-        enhanced = refine_people(image, alpha, refinement, support)
-        ratio = float(enhanced.sum()) / max(float(alpha.sum()), 1)
-        if .8 < ratio < 1.2:
-            alpha = enhanced
-        else:
-            print("Keeping initial mask after unusually large change.")
     mask = Image.fromarray(np.uint8(np.rint(alpha*255))).resize(original.size, Image.Resampling.BICUBIC)
     from PIL import ImageChops
     mask = ImageChops.darker(mask, original.getchannel("A"))
@@ -307,7 +202,7 @@ def main():
     if not url:
         raise ValueError("INPUT_IMAGE_URL is missing.")
 
-    print(f"HORJE v5 subject extraction starting; request={request_id}")
+    print(f"HORJE v4 subject extraction starting; request={request_id}")
     data = download_input(url)
     image, original = prepare_image(data)
     mode = make_output(image, original, MODEL_MAP[model], refinement)
