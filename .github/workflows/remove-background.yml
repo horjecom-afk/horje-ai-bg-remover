@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   remove-background:
-    name: Subject extraction - ${{ inputs.model }}
+    name: HORJE V7 - ${{ inputs.model }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -51,6 +51,16 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Verify HORJE V7 script
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          path = Path(".github/scripts/remove_background.py")
+          data = path.read_text(encoding="utf-8-sig")
+          if 'ENGINE = "HORJE-V7"' not in data:
+              raise SystemExit("Wrong script. Replace .github/scripts/remove_background.py on the same branch as this workflow.")
+          compile(data, str(path), "exec")
+          PYTHON
       - name: Install CPU AI dependencies
         run: |
           python -m pip install --upgrade pip
@@ -68,7 +78,19 @@ jobs:
           MKL_NUM_THREADS: '1'
           NUMEXPR_NUM_THREADS: '1'
           YOLO_CONFIG_DIR: /tmp/horje-yolo
-        run: python .github/scripts/remove_background.py
+        run: |
+          python -u .github/scripts/remove_background.py
+          python - <<'PYTHON'
+          import hashlib, os
+          from PIL import Image
+          key = hashlib.sha256(os.environ["REQUEST_ID"].strip().encode()).hexdigest()[:16]
+          with Image.open("output/horje-result.png") as im:
+              stamp = im.info.get("HORJE","")
+              if not stamp.startswith("HORJE-V7|" + key + "|"):
+                  raise SystemExit("Wrong engine or request in PNG.")
+              im.verify()
+          print("Verified HORJE-V7", " / ".join(stamp.split("|")[2:]))
+          PYTHON
 
       - name: Upload result artifact
         uses: actions/upload-artifact@v5
