@@ -1,215 +1,201 @@
+#!/usr/bin/env python3
+"""
+HORJE AI Background Removal
+Subject-first segmentation:
+- If people are detected, keep every detected person and suppress detected furniture/support objects.
+- Otherwise keep detected COCO foreground objects except common furniture/support classes.
+- If detector finds no reliable target, fall back to BiRefNet's general foreground mask.
+BiRefNet alpha is used to refine the coarse YOLO segmentation boundary.
+"""
 import io
 import os
 import sys
-import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
-from PIL import Image, ImageOps, ImageFilter
-from rembg import new_session, remove
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/horje-yolo")
+os.environ.setdefault("ULTRALYTICS_SETTINGS", "/tmp/horje-yolo/settings.json")
 
-ALLOWED_MODELS = {
-    "birefnet-general",
-    "birefnet-portrait",
-    "birefnet-general-lite",
-}
-ALLOWED_REFINEMENT = {"fine", "balanced", "off"}
-MAX_DOWNLOAD_BYTES = 30 * 1024 * 1024
+from PIL import Image, ImageFilter, ImageOps
+import numpy as np
+import onnxruntime as ort
+from rembg import remove, new_session
+from ultralytics import YOLO
+
+MAX_BYTES = 30 * 1024 * 1024
 MAX_PIXELS = 50_000_000
-MAX_INFERENCE_SIDE = 2048
+MAX_SIDE = 2048
+OUT = Path("output/horje-result.png")
+OUT.parent.mkdir(parents=True, exist_ok=True)
 
-# Validate the file signature before Pillow attempts to decode it.
-def detect_image_format(data: bytes) -> str:
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "PNG"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "JPEG"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "GIF"
-    if data.startswith(b"BM"):
-        return "BMP"
-    if data.startswith((b"II*\x00", b"MM\x00*")):
-        return "TIFF"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "WEBP"
-    raise ValueError(
-        "Downloaded response is not a supported image. "
-        "The website may have returned an HTML error page, access-denied page, or incomplete file."
-    )
+MODEL_MAP = {
+    "birefnet-general": "birefnet-general",
+    "birefnet-portrait": "birefnet-portrait",
+    "birefnet-general-lite": "birefnet-general-lite",
+}
+REFINEMENTS = {"fine", "balanced", "off"}
 
+# COCO class IDs that are usually supports/background props, not the intended
+# subject in a product/portrait cutout. Person is handled separately.
+SUPPORT_CLASSES = {13, 56, 57, 58, 59, 60}  # bench, chair, couch, potted plant, bed, dining table
 
-def download_source(url: str) -> bytes:
+def download_input(url: str) -> bytes:
     if not url.startswith("https://"):
-        raise ValueError("The temporary source URL must use HTTPS.")
+        raise ValueError("The input image URL must use HTTPS.")
+    req = urllib.request.Request(url, headers={"User-Agent": "HORJE-AI-Background-Remover/2.0"})
+    with urllib.request.urlopen(req, timeout=35) as response:
+        data = response.read(MAX_BYTES + 1)
+    if not data or len(data) > MAX_BYTES:
+        raise ValueError("Image is empty or exceeds the 30 MB limit.")
+    return data
 
-    last_error = None
-    for attempt in range(1, 7):
-        request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; HORJE-AI-Background-Remover/2.0)",
-                "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                "Cache-Control": "no-cache",
-                "Pragma": "no-cache",
-            },
+def prepare_image(data: bytes):
+    with Image.open(io.BytesIO(data)) as im:
+        im = ImageOps.exif_transpose(im)
+        if im.width * im.height > MAX_PIXELS:
+            raise ValueError("Image exceeds 50 megapixels.")
+        im.load()
+        original = im.convert("RGB")
+    original_size = original.size
+    if max(original.size) > MAX_SIDE:
+        ratio = MAX_SIDE / max(original.size)
+        original = original.resize(
+            (max(1, round(original.width * ratio)), max(1, round(original.height * ratio))),
+            Image.Resampling.LANCZOS
         )
-        try:
-            with urllib.request.urlopen(request, timeout=75) as response:
-                status = getattr(response, "status", 200)
-                content_type = (response.headers.get("Content-Type") or "").lower()
-                data = response.read(MAX_DOWNLOAD_BYTES + 1)
+    return original, original_size
 
-                if status != 200:
-                    raise ValueError(f"Temporary image endpoint returned HTTP {status}.")
-                if not data:
-                    raise ValueError("Temporary image endpoint returned an empty response.")
-                if len(data) > MAX_DOWNLOAD_BYTES:
-                    raise ValueError("Image exceeds the 30 MB processing limit.")
-
-                image_format = detect_image_format(data)
-                if content_type and not (
-                    content_type.startswith("image/")
-                    or content_type in ("application/octet-stream", "binary/octet-stream")
-                ):
-                    raise ValueError(
-                        f"Expected an image response but received Content-Type: {content_type}."
-                    )
-                print(f"Downloaded and validated {image_format}: {len(data)} bytes.")
-                return data
-
-        except urllib.error.HTTPError as exc:
-            # Do not print the signed URL (it contains a short-lived token).
-            last_error = f"HTTP {exc.code}"
-            print(f"Download attempt {attempt}/6 failed: HTTP {exc.code}", flush=True)
-            if attempt < 6:
-                time.sleep(min(3 * attempt, 15))
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            # Keep signed query-string credentials out of public workflow logs.
-            reason = getattr(exc, "reason", None)
-            safe_error = str(reason) if reason is not None else str(exc)
-            if "github-input.php" in safe_error:
-                safe_error = "temporary image endpoint connection failed"
-            last_error = safe_error
-            print(f"Download attempt {attempt}/6 failed: {safe_error}", flush=True)
-            if attempt < 6:
-                time.sleep(min(3 * attempt, 15))
-
-    raise RuntimeError(
-        "Could not retrieve a valid source image after six attempts. "
-        f"Last error: {last_error}"
+def get_birefnet_mask(image: Image.Image, model_name: str) -> Image.Image:
+    session_options = ort.SessionOptions()
+    session_options.intra_op_num_threads = 1
+    session_options.inter_op_num_threads = 1
+    session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    session_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    session_options.log_severity_level = 3
+    session = new_session(
+        model_name,
+        providers=["CPUExecutionProvider"],
+        sess_options=session_options
     )
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    result = remove(buf.getvalue(), session=session)
+    with Image.open(io.BytesIO(result)) as cutout:
+        rgba = cutout.convert("RGBA")
+        return rgba.getchannel("A").copy()
 
+def get_subject_mask(image: Image.Image) -> tuple[Image.Image | None, str]:
+    """Return union of target instance masks; all people take priority."""
+    detector = YOLO("yolov8n-seg.pt")
+    result = detector.predict(
+        source=image,
+        imgsz=640,
+        conf=0.28,
+        iou=0.50,
+        device="cpu",
+        verbose=False,
+        retina_masks=True,
+        max_det=100
+    )[0]
+    if result.masks is None or result.boxes is None or len(result.boxes) == 0:
+        return None, "birefnet-fallback"
 
-def open_source(data: bytes) -> Image.Image:
-    Image.MAX_IMAGE_PIXELS = MAX_PIXELS
-    # Verify and reopen to catch truncated/corrupt image payloads.
-    with Image.open(io.BytesIO(data)) as check:
-        check.verify()
-    with Image.open(io.BytesIO(data)) as opened:
-        opened = ImageOps.exif_transpose(opened)
-        if getattr(opened, "n_frames", 1) > 1:
-            opened.seek(0)  # Use the first frame for animated GIF input.
-        if opened.width < 2 or opened.height < 2:
-            raise ValueError("Image dimensions are invalid.")
-        if opened.width * opened.height > MAX_PIXELS:
-            raise ValueError("Image exceeds the 50-megapixel safety limit.")
-        # Composite transparent source pixels over white for stable model input.
-        rgba = opened.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        background.alpha_composite(rgba)
-        return background.convert("RGB")
+    names = result.names
+    cls_ids = result.boxes.cls.cpu().numpy().astype(int)
+    confs = result.boxes.conf.cpu().numpy()
+    masks = result.masks.data.cpu().numpy()
+    h, w = image.height, image.width
 
-
-def inference_image(source: Image.Image) -> Image.Image:
-    longest = max(source.size)
-    if longest <= MAX_INFERENCE_SIDE:
-        return source.copy()
-    ratio = MAX_INFERENCE_SIDE / float(longest)
-    size = (
-        max(1, round(source.width * ratio)),
-        max(1, round(source.height * ratio)),
-    )
-    return source.resize(size, Image.Resampling.LANCZOS)
-
-
-def make_mask(source: Image.Image, model: str, refinement: str) -> Image.Image:
-    session = new_session(model, providers=["CPUExecutionProvider"])
-    options = {"session": session, "post_process_mask": True}
-
-    if refinement == "fine":
-        options.update(
-            alpha_matting=True,
-            alpha_matting_foreground_threshold=240,
-            alpha_matting_background_threshold=10,
-            alpha_matting_erode_size=10,
-        )
-    elif refinement == "balanced":
-        options.update(
-            alpha_matting=True,
-            alpha_matting_foreground_threshold=230,
-            alpha_matting_background_threshold=15,
-            alpha_matting_erode_size=6,
-        )
+    person_indices = [i for i, c in enumerate(cls_ids) if c == 0 and confs[i] >= 0.25]
+    if person_indices:
+        selected = person_indices
+        mode = "all-people"
     else:
-        options.update(alpha_matting=False)
+        selected = [
+            i for i, c in enumerate(cls_ids)
+            if c not in SUPPORT_CLASSES and confs[i] >= 0.30
+        ]
+        mode = "detected-objects"
 
-    # rembg returns an RGBA PIL image for PIL input.
-    result = remove(source, **options)
-    if not isinstance(result, Image.Image):
-        result = Image.open(io.BytesIO(result))
-    return result.convert("RGBA").getchannel("A")
+    if not selected:
+        return None, "birefnet-fallback"
 
+    union = np.zeros((h, w), dtype=np.uint8)
+    for i in selected:
+        m = Image.fromarray((masks[i] > 0.45).astype(np.uint8) * 255).resize(
+            (w, h), Image.Resampling.NEAREST
+        )
+        arr = np.asarray(m, dtype=np.uint8)
+        # Ignore tiny accidental detections; retain all reasonable people/products.
+        if int((arr > 0).sum()) < max(100, int(w * h * 0.0005)):
+            continue
+        union = np.maximum(union, arr)
 
-def main() -> None:
+    if not np.any(union):
+        return None, "birefnet-fallback"
+    return Image.fromarray(union, mode="L"), mode
+
+def make_output(image: Image.Image, original_size, model_name: str, refinement: str):
+    alpha = get_birefnet_mask(image, model_name)
+    target_mask, mode = get_subject_mask(image)
+
+    if target_mask is None:
+        final_alpha = alpha
+    else:
+        # Expand the detector mask slightly so wispy hair and soft edges can be
+        # recovered from BiRefNet, while preventing tables/chairs outside the
+        # target instance mask from leaking into the final cutout.
+        radius = 9 if refinement == "fine" else (7 if refinement == "balanced" else 5)
+        allowed = target_mask.filter(ImageFilter.MaxFilter(radius))
+        # YOLO gives the semantic object boundary; BiRefNet provides alpha detail.
+        a = np.asarray(alpha, dtype=np.float32) / 255.0
+        m = np.asarray(allowed, dtype=np.float32) / 255.0
+        final = np.clip(a * m, 0.0, 1.0)
+        # Where the instance mask is confidently inside the subject, avoid
+        # transparent holes caused by BiRefNet under-segmentation.
+        core = np.asarray(target_mask, dtype=np.float32) / 255.0
+        final = np.maximum(final, core * 0.92)
+        final_alpha = Image.fromarray(np.uint8(np.clip(final * 255, 0, 255)), "L")
+
+    if refinement != "off":
+        blur = 0.35 if refinement == "fine" else 0.55
+        final_alpha = final_alpha.filter(ImageFilter.GaussianBlur(blur))
+
+    rgba = image.convert("RGBA")
+    rgba.putalpha(final_alpha)
+    if rgba.size != original_size:
+        rgba = rgba.resize(original_size, Image.Resampling.LANCZOS)
+    rgba.save(OUT, format="PNG", optimize=True)
+    return mode
+
+def main():
     url = os.environ.get("INPUT_IMAGE_URL", "").strip()
-    request_id = os.environ.get("REQUEST_ID", "unknown")
+    request_id = os.environ.get("REQUEST_ID", "unknown").strip()
     model = os.environ.get("MODEL_NAME", "birefnet-general").strip()
-    refinement = os.environ.get("REFINEMENT", "fine").strip()
+    refinement = os.environ.get("REFINEMENT", "fine").strip().lower()
+    if model not in MODEL_MAP:
+        raise ValueError("Unsupported BiRefNet model.")
+    if refinement not in REFINEMENTS:
+        raise ValueError("Unsupported refinement value.")
+    if not url:
+        raise ValueError("INPUT_IMAGE_URL is missing.")
 
-    if model not in ALLOWED_MODELS:
-        raise ValueError(f"Unsupported model: {model}")
-    if refinement not in ALLOWED_REFINEMENT:
-        raise ValueError(f"Unsupported refinement mode: {refinement}")
-
-    print(f"HORJE request: {request_id}")
-    print(f"Model: {model}; edge refinement: {refinement}")
-
-    raw = download_source(url)
-    original = open_source(raw)
-    print(f"Original dimensions: {original.width}x{original.height}")
-
-    reduced = inference_image(original)
-    print(f"Inference dimensions: {reduced.width}x{reduced.height}")
-
-    mask = make_mask(reduced, model, refinement)
-    if mask.size != original.size:
-        mask = mask.resize(original.size, Image.Resampling.LANCZOS)
-
-    # Very light antialiasing avoids jagged enlarged mask edges without
-    # noticeably blurring hair or thin object boundaries.
-    mask = mask.filter(ImageFilter.GaussianBlur(radius=0.25))
-
-    output = original.convert("RGBA")
-    output.putalpha(mask)
-
-    out_dir = Path("output")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "horje-result.png"
-    output.save(out_path, format="PNG", optimize=True)
-
-    # Re-open and validate the artifact before uploading it.
-    with Image.open(out_path) as check:
-        check.verify()
-
-    print("SUCCESS: Transparent PNG created and verified.")
-    print(f"Output dimensions: {output.width}x{output.height}")
-    print(f"Output bytes: {out_path.stat().st_size}")
-
+    print(f"HORJE subject extraction starting; request={request_id}")
+    data = download_input(url)
+    image, original_size = prepare_image(data)
+    mode = make_output(image, original_size, MODEL_MAP[model], refinement)
+    print(f"Extraction mode: {mode}")
+    print(f"Input dimensions: {original_size[0]}x{original_size[1]}")
+    print(f"Output: {OUT} ({OUT.stat().st_size} bytes)")
+    print("Completed.")
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"HORJE PROCESSING ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise
