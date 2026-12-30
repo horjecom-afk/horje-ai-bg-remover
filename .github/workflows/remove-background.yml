@@ -54,11 +54,12 @@ jobs:
       - name: Install CPU AI dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "ultralytics==8.3.70"
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "ultralytics==8.3.70"
 
       - name: Remove background and extract subjects
         env:
-          INPUT_IMAGE_URL: ${{ inputs.image_url }}
+          # Read the signed URL from GITHUB_EVENT_PATH to keep it out of step env logs.
           REQUEST_ID: ${{ inputs.request_id }}
           MODEL_NAME: ${{ inputs.model }}
           REFINEMENT: ${{ inputs.refinement }}
