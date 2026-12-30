@@ -1,4 +1,3 @@
-
 name: HORJE AI Background Removal
 
 run-name: HORJE BG Removal ${{ inputs.request_id }}
@@ -10,12 +9,10 @@ on:
         description: Signed temporary image URL from the HORJE website
         required: true
         type: string
-
       request_id:
         description: Unique request identifier
         required: true
         type: string
-
       model:
         description: BiRefNet model
         required: true
@@ -24,7 +21,6 @@ on:
           - birefnet-general
           - birefnet-portrait
           - birefnet-general-lite
-
       refinement:
         description: Alpha edge refinement
         required: true
@@ -32,7 +28,7 @@ on:
         options:
           - fine
           - balanced
-          - off
+          - 'off'
 
 permissions:
   contents: read
@@ -43,10 +39,9 @@ concurrency:
 
 jobs:
   remove-background:
-    name: BiRefNet ${{ inputs.model }} - ${{ inputs.refinement }}
+    name: Subject extraction - ${{ inputs.model }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
+    timeout-minutes: 25
     steps:
       - name: Check out workflow repository
         uses: actions/checkout@v4
@@ -55,25 +50,23 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
 
-      - name: Install AI dependencies
+      - name: Install CPU AI dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0"
+          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "ultralytics==8.3.70"
 
-      - name: Remove background and preserve source resolution
+      - name: Remove background and extract subjects
         env:
           INPUT_IMAGE_URL: ${{ inputs.image_url }}
           REQUEST_ID: ${{ inputs.request_id }}
           MODEL_NAME: ${{ inputs.model }}
           REFINEMENT: ${{ inputs.refinement }}
-          OPENBLAS_NUM_THREADS: '1'
           OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
           NUMEXPR_NUM_THREADS: '1'
-          ORT_LOG_SEVERITY_LEVEL: '3'
-          PYTHONUNBUFFERED: '1'
+          YOLO_CONFIG_DIR: /tmp/horje-yolo
         run: python .github/scripts/remove_background.py
 
       - name: Upload result artifact
