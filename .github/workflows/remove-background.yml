@@ -1,3 +1,4 @@
+
 name: HORJE AI Background Removal
 
 run-name: HORJE BG Removal ${{ inputs.request_id }}
@@ -9,10 +10,12 @@ on:
         description: Signed temporary image URL from the HORJE website
         required: true
         type: string
+
       request_id:
         description: Unique request identifier
         required: true
         type: string
+
       model:
         description: BiRefNet model
         required: true
@@ -21,6 +24,7 @@ on:
           - birefnet-general
           - birefnet-portrait
           - birefnet-general-lite
+
       refinement:
         description: Alpha edge refinement
         required: true
@@ -42,6 +46,7 @@ jobs:
     name: BiRefNet ${{ inputs.model }} - ${{ inputs.refinement }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+
     steps:
       - name: Check out workflow repository
         uses: actions/checkout@v4
