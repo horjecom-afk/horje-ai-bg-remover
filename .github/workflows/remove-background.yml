@@ -50,7 +50,7 @@ concurrency:
 
 jobs:
   remove-background:
-    name: HORJE Subject 3 - ${{ inputs.model }}
+    name: HORJE Direct 4 - ${{ inputs.model }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -62,13 +62,13 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Verify HORJE Subject 3 script
+      - name: Verify HORJE Direct 4 script
         run: |
           python - <<'PYTHON'
           from pathlib import Path
           path = Path(".github/scripts/remove_background.py")
           data = path.read_text(encoding="utf-8-sig")
-          if 'ENGINE = "HORJE-SUBJECT-3"' not in data:
+          if 'ENGINE = "HORJE-DIRECT-4"' not in data:
               raise SystemExit("Wrong script. Replace .github/scripts/remove_background.py on the same branch as this workflow.")
           compile(data, str(path), "exec")
           PYTHON
@@ -77,7 +77,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "opencv-python-headless<4.12"
 
-      - name: Test fusion, recovery, edges and fallback
+      - name: Test direct selection, recovery, edges and fallback
         run: python .github/scripts/remove_background.py --self-test
 
       - name: Install optional instance detector
@@ -109,10 +109,10 @@ jobs:
           key = hashlib.sha256(os.environ["REQUEST_ID"].strip().encode()).hexdigest()[:16]
           with Image.open("output/horje-result.png") as im:
               stamp = im.info.get("HORJE","")
-              if not stamp.startswith("HORJE-SUBJECT-3|" + key + "|"):
+              if not stamp.startswith("HORJE-DIRECT-4|" + key + "|"):
                   raise SystemExit("Wrong engine or request in PNG.")
               im.verify()
-          print("Verified HORJE-SUBJECT-3", " / ".join(stamp.split("|")[2:]))
+          print("Verified HORJE-DIRECT-4", " / ".join(stamp.split("|")[2:]))
           PYTHON
 
       - name: Upload result artifact
