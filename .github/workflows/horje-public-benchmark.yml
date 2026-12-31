@@ -1,0 +1,304 @@
+name: HORJE Public Model Benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Benchmark ${{ matrix.model }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        model:
+          - birefnet-general
+          - birefnet-general-lite
+          - birefnet-massive
+          - isnet-general-use
+          - u2net
+          - birefnet-portrait
+          - u2net_human_seg
+          - detector
+          - semantic
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install benchmark dependencies
+        run: |
+          python -m pip install "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "scikit-image==0.25.2"
+      - name: Install segmentation model runtime
+        if: matrix.model != 'detector' && matrix.model != 'semantic'
+        run: |
+          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "numpy<2" "opencv-python-headless<4.12"
+      - name: Install category segmentation runtime
+        if: matrix.model == 'detector' || matrix.model == 'semantic'
+        run: |
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          if [ "${{ matrix.model }}" = "detector" ]; then
+            python -m pip install "ultralytics==8.3.70" "numpy<2" "opencv-python<4.12"
+          fi
+      - name: Run independent model on public samples
+        env:
+          BENCHMARK_MODEL: ${{ matrix.model }}
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+        run: |
+          python -u - <<'PYTHON'
+          import io,json,os,time,sys,urllib.request
+          from pathlib import Path
+          import numpy as np
+          from PIL import Image,ImageOps
+          from skimage import data
+
+          model=os.environ["BENCHMARK_MODEL"]
+          root=Path("benchmark")
+          root.mkdir(exist_ok=True)
+          report={"model":model,"samples":{},"input_errors":{},"note":"Public benchmark assets only. No website input or customer images."}
+          samples={}
+          def add(name,category,source,loader):
+              try:
+                  image=ImageOps.exif_transpose(loader()).convert("RGB")
+                  image.thumbnail((1024,1024),Image.Resampling.LANCZOS)
+                  samples[name]=(image,category,source)
+              except Exception as exc:
+                  report["input_errors"][name]=type(exc).__name__
+          def public_photo(url):
+              req=urllib.request.Request(url,headers={"User-Agent":"HORJE-PublicSegmentationBenchmark/1.0"})
+              with urllib.request.urlopen(req,timeout=25) as response:
+                  content=response.read(8*1024*1024+1)
+              if len(content)>8*1024*1024:raise ValueError("Image too large")
+              with Image.open(io.BytesIO(content)) as f:return f.copy()
+          docs="https://scikit-image.org/docs/stable/api/skimage.data.html"
+          add("portrait","people",docs+"#skimage.data.astronaut",lambda:Image.fromarray(data.astronaut()))
+          add("photographer","people",docs+"#skimage.data.camera",lambda:Image.fromarray(data.camera()))
+          add("group-table","people","https://commons.wikimedia.org/wiki/File:NASA_Astronaut_Group_6.jpg",
+              lambda:public_photo("https://upload.wikimedia.org/wikipedia/commons/9/9b/NASA_Astronaut_Group_6.jpg"))
+          add("group-crew","people","https://commons.wikimedia.org/wiki/File:STS-130_Official_Crew_Photo.jpg",
+              lambda:public_photo("https://upload.wikimedia.org/wikipedia/commons/4/4b/STS-130_Official_Crew_Photo.jpg"))
+          add("cat","animals",docs+"#skimage.data.chelsea",lambda:Image.fromarray(data.chelsea()))
+          add("coffee","product",docs+"#skimage.data.coffee",lambda:Image.fromarray(data.coffee()))
+          add("rocket","all",docs+"#skimage.data.rocket",lambda:Image.fromarray(data.rocket()))
+          if not samples:raise RuntimeError("No benchmark samples available")
+
+          def save_mask(name,image,a,subdir):
+              if a.shape!=(image.height,image.width) or a.min()<0 or a.max()>1 or not np.isfinite(a).all():
+                  raise ValueError("Invalid mask")
+              out=root/name;out.mkdir(exist_ok=True)
+              mask=Image.fromarray(np.uint8(np.rint(a*255)))
+              mask.save(out/(subdir+"-mask.png"))
+              cut=image.convert("RGBA");cut.putalpha(mask);cut.save(out/(subdir+"-cutout.png"))
+              return {"opaque_pct":round(float((a>=.995).mean()*100),2),"partial_pct":round(float(((a>.005)&(a<.995)).mean()*100),2),"background_pct":round(float((a<=.005).mean()*100),2)}
+
+          def write_report():
+              (root/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+          write_report()
+          session=None
+          try:
+              if model=="detector":
+                  from ultralytics import YOLO
+                  session=YOLO("yolov8s-seg.pt")
+              elif model=="semantic":
+                  import torch
+                  from torchvision.models.segmentation import lraspp_mobilenet_v3_large, LRASPP_MobileNet_V3_Large_Weights
+                  torch.set_num_threads(1)
+                  weights=LRASPP_MobileNet_V3_Large_Weights.DEFAULT
+                  session=lraspp_mobilenet_v3_large(weights=weights).eval()
+              else:
+                  from rembg import new_session,remove
+                  session=new_session(model,providers=["CPUExecutionProvider"])
+          except Exception as exc:
+              report["model_error"]=type(exc).__name__;write_report();raise
+
+          for name,(image,category,source) in samples.items():
+              out=root/name;out.mkdir(exist_ok=True)
+              record={"category":category,"source":source,"size":list(image.size)}
+              report["samples"][name]=record
+              # Only known public sources, never accept uploaded images or arbitrary URLs.
+              image.save(out/"source.png")
+              if model in {"u2net_human_seg","birefnet-portrait"} and category!="people":
+                  record["status"]="not_applicable";write_report();continue
+              start=time.monotonic()
+              try:
+                  if model=="detector":
+                      result=session.predict(source=image,imgsz=1024,conf=.24,iou=.55,device="cpu",verbose=False,retina_masks=True,max_det=32)[0]
+                      items=[] if result.masks is None else [(int(c),float(q),m.cpu().numpy()>.5) for c,q,m in zip(result.boxes.cls,result.boxes.conf,result.masks.data)]
+                      np.savez_compressed(out/"instances.npz",classes=np.array([c for c,q,m in items],dtype=np.int32),scores=np.array([q for c,q,m in items],dtype=np.float32),masks=np.array([m for c,q,m in items],dtype=bool))
+                      record["instances"]=[]
+                      for i,(c,q,m) in enumerate(items):
+                          if m.shape!=(image.height,image.width):continue
+                          yy,xx=np.where(m)
+                          if len(xx):
+                              record["instances"].append({"id":i,"class":c,"confidence":q,"pixels":int(m.sum()),"bbox":[int(xx.min()),int(yy.min()),int(xx.max()+1),int(yy.max()+1)]})
+                      for label,classes in (("people",{0}),("animals",set(range(14,24))),("furniture",{13,56,57,59,60})):
+                          union=np.zeros((image.height,image.width),bool)
+                          for c,q,m in items:
+                              if c in classes and m.shape==union.shape:union|=m
+                          save_mask(name,image,union.astype(np.float32),"detector-"+label)
+                  elif model=="semantic":
+                      with torch.inference_mode():
+                          logits=session(weights.transforms()(image).unsqueeze(0))["out"].softmax(dim=1)
+                          for label,wanted in (("people",{"person"}),("animals",{"bird","cat","cow","dog","horse","sheep"})):
+                              indices=[i for i,c in enumerate(weights.meta["categories"]) if c in wanted]
+                              a=logits[:,indices].sum(dim=1)[0].cpu().numpy()
+                              a=np.asarray(Image.fromarray(a).resize(image.size,Image.Resampling.BILINEAR),np.float32).clip(0,1)
+                              save_mask(name,image,a,"semantic-"+label)
+                  else:
+                      a=np.asarray(remove(image,session=session,only_mask=True,post_process_mask=False).convert("L").resize(image.size),np.float32)/255
+                      record.update(save_mask(name,image,a,model))
+                  record["status"]="ok"
+              except Exception as exc:
+                  record["status"]="failed";record["error_type"]=type(exc).__name__
+                  print(name,"failed",type(exc).__name__,flush=True)
+              record["seconds"]=round(time.monotonic()-start,1)
+              write_report()
+              print(model,name,record["status"],record.get("seconds"),flush=True)
+          if not any(s.get("status")=="ok" for s in report["samples"].values()):
+              raise RuntimeError("All applicable samples failed")
+          PYTHON
+      - name: Save individual model diagnostics
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: MODEL-${{ matrix.model }}
+          path: benchmark/
+          if-no-files-found: warn
+          retention-days: 1
+
+  summarize:
+    name: Assemble comparison and current-engine replay
+    needs: compare
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install report dependencies
+        run: python -m pip install "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16"
+      - name: Download model outputs
+        uses: actions/download-artifact@v5
+        with:
+          pattern: MODEL-*
+          path: downloads
+      - name: Assemble benchmark report
+        run: |
+          python -u - <<'PYTHON'
+          import json,os,importlib.util,shutil
+          from pathlib import Path
+          import numpy as np
+          from PIL import Image,ImageDraw
+
+          root=Path("results");root.mkdir(exist_ok=True)
+          downloads=Path("downloads")
+          reports={}
+          for path in sorted(downloads.glob("*/report.json")):
+              report=json.loads(path.read_text());reports[report["model"]]=report
+          (root/"model-reports.json").write_text(json.dumps(reports,indent=2))
+          if not reports:raise RuntimeError("No model reports were downloaded.")
+          core=None
+          try:
+              spec=importlib.util.spec_from_file_location("core",".github/scripts/remove_background.py")
+              core=importlib.util.module_from_spec(spec);spec.loader.exec_module(core)
+          except Exception as exc:print("Production replay unavailable:",type(exc).__name__)
+          sample_names=sorted({name for report in reports.values() for name in report.get("samples",{})})
+          model_order=["birefnet-general","birefnet-general-lite","birefnet-massive","isnet-general-use","u2net","birefnet-portrait","u2net_human_seg","detector","semantic"]
+          overview={"models":list(reports),"samples":{},"note":"Real public photos are visually evaluated; alpha coverage is not accuracy. No personal inputs. Production replay uses captured model outputs; actual processing timings may differ."}
+          def find(model,sample,filename):
+              p=downloads/("MODEL-"+model)/sample/filename
+              return p if p.is_file() else None
+          for name in sample_names:
+              out=root/name;out.mkdir(exist_ok=True)
+              src=next((p for model in model_order if (p:=find(model,name,"source.png"))),None)
+              if src is None:continue
+              image=Image.open(src).convert("RGB")
+              image.save(out/"source.png")
+              record=next((r["samples"][name] for r in reports.values() if name in r.get("samples",{})),{})
+              category=record.get("category","all")
+              summary={"category":category,"source":record.get("source"),"candidates":[],"production_replay":[]}
+              overview["samples"][name]=summary
+              shape=(image.height,image.width)
+              def load_mask(path):
+                  if path is None:return None
+                  with Image.open(path) as f:a=np.asarray(f.convert("L"),np.float32)/255
+                  return a if a.shape==shape else None
+              entries=[]
+              def add(label,a,refined_image=None):
+                  if a is None:return
+                  mask=Image.fromarray(np.uint8(np.rint(np.clip(a,0,1)*255)))
+                  cut=(image if refined_image is None else refined_image).convert("RGBA");cut.putalpha(mask)
+                  mask.save(out/(label+"-mask.png"));cut.save(out/(label+"-cutout.png"))
+                  entries.append((label,cut,mask))
+                  summary["candidates"].append(label)
+              masks={}
+              for model in model_order:
+                  if model in {"detector","semantic"}:
+                      for subtype in (["people","animals","furniture"] if model=="detector" else ["people","animals"]):
+                          label=model+"-"+subtype
+                          a=load_mask(find(model,name,label+"-mask.png"))
+                          if model=="semantic":masks[("semantic",subtype)]=a
+                          add(label,a)
+                  else:
+                      a=load_mask(find(model,name,model+"-mask.png"))
+                      masks[("mask",model)]=a
+                      add(model,a)
+              # The current production combination is evaluated on exactly these
+              # stored independent masks, without running any model again.
+              if core is not None:
+                  instance_file=find("detector",name,"instances.npz")
+                  items=None
+                  if instance_file:
+                      with np.load(instance_file,allow_pickle=False) as data:
+                          items=[(int(c),float(q),m.astype(bool)) for c,q,m in zip(data["classes"],data["scores"],data["masks"])]
+                  class Replay:
+                      def run(self,kind,model,timeout):
+                          return items if kind=="detect" else masks.get((kind,model))
+                  for mode in dict.fromkeys(["auto",category]):
+                      try:
+                          a,route,cleanup=core.extract(image,Image.new("L",image.size,255),"birefnet-general","fine",Replay(),requested=mode)
+                          add("current-"+mode+"-before-edges",a)
+                          mask=Image.fromarray(np.uint8(np.rint(np.clip(a,0,1)*255)))
+                          refined,finished=core.native_edges(image.convert("RGBA"),mask,"fine")
+                          add("current-"+mode+"-after-edges",np.asarray(finished,np.float32)/255,refined)
+                          summary["production_replay"].append({"mode":mode,"route":route,"cleanup":cleanup})
+                      except Exception as exc:
+                          summary["production_replay"].append({"mode":mode,"error_type":type(exc).__name__})
+              # Contact sheet: original at top, then each cutout and corresponding mask.
+              w=680;rh=230
+              sheet=Image.new("RGB",(w,rh*(1+len(entries))),"#ecf0f3")
+              draw=ImageDraw.Draw(sheet)
+              thumb=image.copy();thumb.thumbnail((640,193))
+              draw.text((12,8),name+" - SOURCE",fill="#17212b")
+              sheet.paste(thumb,((w-thumb.width)//2,27))
+              for i,(label,cut,mask) in enumerate(entries,1):
+                  y=i*rh;draw.text((12,y+5),label,fill="#17212b")
+                  cut.thumbnail((310,197));mask.thumbnail((310,197))
+                  for x in range(0,310,16):
+                      for dy in range(0,197,16):
+                          c="#c7cbd0" if ((x//16+dy//16)%2) else "#f6f7f8"
+                          draw.rectangle((12+x,y+24+dy,12+min(309,x+15),y+24+min(196,dy+15)),fill=c)
+                  sheet.paste(cut,(12+(310-cut.width)//2,y+24+(197-cut.height)//2),cut)
+                  sheet.paste(mask.convert("RGB"),(350+(310-mask.width)//2,y+24+(197-mask.height)//2))
+              sheet.save(out/"comparison.jpg",quality=88)
+          (root/"overview.json").write_text(json.dumps(overview,indent=2))
+          print("Comparisons written for",len(sample_names),"public samples.")
+          PYTHON
+      - name: Upload combined benchmark
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: HORJE-Public-Benchmark
+          path: results/
+          if-no-files-found: warn
+          retention-days: 1
