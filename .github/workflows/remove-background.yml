@@ -21,6 +21,17 @@ on:
           - birefnet-general
           - birefnet-portrait
           - birefnet-general-lite
+      subject_mode:
+        description: Target subject category
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - people
+          - product
+          - animals
+          - all
       refinement:
         description: Alpha edge refinement
         required: true
@@ -39,7 +50,7 @@ concurrency:
 
 jobs:
   remove-background:
-    name: HORJE Universal 2 - ${{ inputs.model }}
+    name: HORJE Subject 3 - ${{ inputs.model }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -51,13 +62,13 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Verify HORJE Universal 2 script
+      - name: Verify HORJE Subject 3 script
         run: |
           python - <<'PYTHON'
           from pathlib import Path
           path = Path(".github/scripts/remove_background.py")
           data = path.read_text(encoding="utf-8-sig")
-          if 'ENGINE = "HORJE-UNIVERSAL-2"' not in data:
+          if 'ENGINE = "HORJE-SUBJECT-3"' not in data:
               raise SystemExit("Wrong script. Replace .github/scripts/remove_background.py on the same branch as this workflow.")
           compile(data, str(path), "exec")
           PYTHON
@@ -83,6 +94,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           MODEL_NAME: ${{ inputs.model }}
           REFINEMENT: ${{ inputs.refinement }}
+          SUBJECT_MODE: ${{ inputs.subject_mode }}
           OMP_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
@@ -97,10 +109,10 @@ jobs:
           key = hashlib.sha256(os.environ["REQUEST_ID"].strip().encode()).hexdigest()[:16]
           with Image.open("output/horje-result.png") as im:
               stamp = im.info.get("HORJE","")
-              if not stamp.startswith("HORJE-UNIVERSAL-2|" + key + "|"):
+              if not stamp.startswith("HORJE-SUBJECT-3|" + key + "|"):
                   raise SystemExit("Wrong engine or request in PNG.")
               im.verify()
-          print("Verified HORJE-UNIVERSAL-2", " / ".join(stamp.split("|")[2:]))
+          print("Verified HORJE-SUBJECT-3", " / ".join(stamp.split("|")[2:]))
           PYTHON
 
       - name: Upload result artifact
