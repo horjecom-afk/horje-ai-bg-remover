@@ -1,9 +1,11 @@
 import hashlib
 import json
-ENGINE = "HORJE-V8"
+ENGINE = "HORJE-CORE-1"
 import io
 import os
 import sys
+import subprocess
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -77,14 +79,14 @@ def detect(image):
     from ultralytics import YOLO
     result = YOLO("yolov8s-seg.pt").predict(
         source=image, imgsz=1024, conf=.24, iou=.55, device="cpu",
-        verbose=False, retina_masks=True, max_det=48)[0]
+        verbose=False, retina_masks=True, max_det=32)[0]
     if result.masks is None:
         return []
     return [(int(c), float(q), m.cpu().numpy() > .5)
             for c, q, m in zip(result.boxes.cls, result.boxes.conf, result.masks.data)]
 
 
-def select(items, shape):
+def legacy_select(items, shape):
     h, w = shape
     candidates = [(c,q,m,int(m.sum())) for c,q,m in items if m.shape == shape]
     people = [v for v in candidates if v[0] == 0 and v[1] >= .29 and v[3] >= h*w*.001]
@@ -503,73 +505,452 @@ def clear_residue(image, alpha):
     return result
 
 
-def make_output(image, original, model_name, refinement):
-    subject, support, mode = select(detect(image), (image.height, image.width))
-    source_alpha = original.getchannel("A")
-    reduced_alpha = source_alpha.resize(image.size,Image.Resampling.BICUBIC)
-    visible = np.asarray(reduced_alpha)>127
-    existing = (mode=="people" and visible.mean()<.9 and
-                (visible & subject).sum() > .63*visible.sum() and
-                (visible & subject).sum() > .7*subject.sum())
-    if existing and mode=="people":
-        # Reuse transparency for an existing cutout instead of segmenting
-        # its white preview again. Never invent missing RGB pixels.
-        alpha = np.asarray(reduced_alpha,dtype=np.float32)/255
-        prior = alpha.copy()
-        cleanup = "existing"
+def retain_detail(alpha, base, portrait, support):
+    """Revisit narrow breaks only when the source model supports a link."""
+    scale=max(alpha.shape)/2048
+    labels, count=nd.label(alpha>.25,np.ones((3,3)))
+    if count<2:
+        return alpha
+    sizes=np.bincount(labels.ravel())
+    sizes[0]=0
+    main=sizes.argmax()
+    tiny=max(3,round(16*scale**2))
+    # Remove isolated specks but preserve fine strands near a larger component.
+    small=(labels>0)&(sizes[labels]<=tiny)
+    nearby=nd.maximum_filter(sizes[labels]>tiny,5)
+    result=alpha.copy()
+    result[nd.maximum_filter(small,3)&~nearby]=0
+    candidates=np.flatnonzero((sizes>max(tiny, sizes[main]*.001)) & (sizes<sizes[main]*.18))
+    if base is None or not candidates.size:
+        return result
+    radius=max(3,round(scale*26))
+    primary=labels==main
+    dist=nd.distance_transform_edt(~primary)
+    evidence=base if portrait is None else np.maximum(base,portrait)
+    for part in sorted(candidates,key=lambda i:-sizes[i])[:8]:
+        secondary=labels==part
+        gap=dist[secondary].min()
+        if gap>radius:
+            continue
+        other=nd.distance_transform_edt(~secondary)
+        corridor=(dist+other <= gap+max(2,scale*6)) & ~support
+        # A complete high-confidence path must join both ends. Never draw
+        # a connection across a blank region or guess a missing stem.
+        path=corridor & ((evidence>.72)|primary|secondary)
+        connected=nd.binary_propagation(path & secondary,mask=path,structure=np.ones((3,3)))
+        if (connected & primary).any():
+            blend=nd.gaussian_filter(connected.astype(np.float32),.55)
+            result=np.maximum(result,blend*evidence)
+    return result
+
+
+def finish_edges(original, mask):
+    """Suppress fringe colour at native size without eroding thin silhouettes."""
+    unit = np.clip(max(original.size)/1300, .75, 4.)
+    radius = max(2,round(4*unit))
+    pad = radius*4+3
+    w,h = original.size
+    output = original.copy()
+    matte = mask.copy()
+    for y in range(0,h,640):
+        for x in range(0,w,640):
+            rect = (max(0,x-pad),max(0,y-pad),min(w,x+640+pad),min(h,y+640+pad))
+            mat = np.asarray(mask.crop(rect),dtype=np.float32)/255
+            solid = mat>.88
+            if solid.all() or not solid.any():
+                continue
+            inside = nd.distance_transform_edt(solid)
+            core = inside>radius
+            if not core.any():
+                continue
+            dist,nearest = nd.distance_transform_edt(~core,return_indices=True)
+            rim = (mat>.02)&(dist>0)&(dist<=radius*2.4)
+            if not rim.any():
+                continue
+            pix = np.array(original.crop(rect))
+            colors = pix[:,:,:3].astype(np.float32)
+            edge = colors[rim]
+            inner = colors[nearest[0][rim],nearest[1][rim]]
+            # Chromatic deviations are measured relative to nearby opaque
+            # material. Preserve brightness and texture, particularly in hair.
+            delta = edge-inner
+            chroma = delta-delta.mean(axis=1,keepdims=True)
+            strength = np.linalg.norm(chroma,axis=1)
+            r,g,b = edge.T
+            green = (g-r) + .42*(r-b)
+            excess = chroma[:,1]-chroma[:,2]*.5
+            neutralize = np.clip((strength-7)/22,0,1)*np.clip((excess-2)/10,0,1)
+            neutralize *= np.clip((green+6)/14,0,1)
+            weight = np.clip((dist[rim]-.4)/(radius*.72),0,1)
+            correction = weight * neutralize
+            rgb = edge - correction[:,None]*(chroma+.65*delta.mean(axis=1,keepdims=True))
+            pix[rim,:3] = np.uint8(np.clip(np.rint(rgb),0,255))
+            # Light feathering on hard steps only. No inward expansion.
+            light = nd.gaussian_filter(mat,max(.5,unit*.48))
+            mat[rim] = np.minimum(mat[rim],light[rim]+.05)
+            mat[rim] *= 1-.28*correction
+            local=(x-rect[0],y-rect[1],min(x+640,w)-rect[0],min(y+640,h)-rect[1])
+            output.paste(Image.fromarray(pix).crop(local),(x,y))
+            matte.paste(Image.fromarray(np.uint8(np.rint(mat*255))).crop(local),(x,y))
+    return output,matte
+
+
+# The detector is advisory. Category-independent foreground masks are always
+# available to the router, including for products outside any COCO class.
+def valid_mask(mask, shape):
+    if mask is None or mask.shape != shape or not np.isfinite(mask).all():
+        return False
+    return bool(np.count_nonzero(mask > .12) >= max(3, int(mask.size*.000005))
+                and mask.max() > .25 and mask.min() >= 0 and mask.max() <= 1)
+
+
+def mask_quality(a):
+    """A modest heuristic for rejecting degenerate masks, not a confidence score."""
+    foreground = a > .45
+    area=float(foreground.mean())
+    uncertain=float(((a>.12)&(a<.8)).mean())
+    extremes = min(1.,area/.003) * min(1.,(1-area)/.02)
+    return extremes - .25*uncertain
+
+
+def foreground_agreement(a,b):
+    a,b=a>.45,b>.45
+    return float((a&b).sum())/max(1,int((a|b).sum()))
+
+
+def merge_opinions(first, second):
+    if second is None:
+        return first
+    if mask_quality(first)<.35 and mask_quality(second)>.6:
+        return second
+    if foreground_agreement(first,second)<.65:
+        # Disagreement is not proof that either image is wrong. Keep the
+        # general model's complete silhouette rather than erasing it.
+        return first
+    # Blend uncertain edges only; keep confident material intact.
+    edge = ((first>.025)&(first<.97))|((second>.025)&(second<.97))
+    return np.where(edge,first*.74+second*.26,first).astype(np.float32)
+
+
+def classify(base, items):
+    shape=base.shape
+    salient=base>.42
+    weighted=np.maximum(base-.25,0)
+    total=max(float(weighted.sum()),1)
+    candidates=[]
+    for c,q,m in items:
+        if m.shape!=shape or q<.28:
+            continue
+        area=int(m.sum())
+        if area<max(8,shape[0]*shape[1]*.00045):
+            continue
+        focus=float(weighted[m].sum())
+        confidence=focus/max(area,.001)
+        if confidence<.20:
+            continue
+        candidates.append((c,q,m,area,focus))
+    zero=np.zeros(shape,bool)
+    if not candidates:
+        return None,zero,"general"
+    people=[v for v in candidates if v[0]==0]
+    animals=[v for v in candidates if 14<=v[0]<=23]
+    objects=[v for v in candidates if v[0]!=0]
+    support=zero.copy()
+    for c,q,m,area,focus in candidates:
+        if c in SUPPORT:
+            support |= m
+
+    def union(values):
+        return np.logical_or.reduce([v[2] for v in values]) if values else zero.copy()
+    persons=union(people)
+    animal=union(animals)
+    person_share=float(weighted[persons].sum())/total
+    animal_share=float(weighted[animal].sum())/total
+    obj_share=float(weighted[union(objects)].sum())/total
+
+    # A large face on the surface of an independently salient rectangular
+    # object can still have high detector confidence. If the person is
+    # surrounded on every side by the object, retain the full object.
+    printed=False
+    if persons.any() and salient.any():
+        sy,sx=np.where(salient)
+        py,px=np.where(persons)
+        boxarea=(sy.max()-sy.min()+1)*(sx.max()-sx.min()+1)
+        margin=max(2,round(max(shape)/125))
+        inset=(py.min()>sy.min()+margin and py.max()<sy.max()-margin and
+               px.min()>sx.min()+margin and px.max()<sx.max()-margin)
+        printed=bool(inset and salient.sum()/boxarea>.82 and person_share<.83)
+    # Reject detections of people that explain only a small part of a product,
+    # screen, poster or other salient foreground. Strong competing objects
+    # can also override a printed human detection.
+    if not printed and people and person_share>=.43 and (person_share>=obj_share*.90 or person_share>=.64):
+        selected,_,mode=legacy_select([(c,q,m) for c,q,m,_,_ in people],shape)
+        if mode=="people" and selected is not None:
+            return selected,support,"people"
+    if animals and animal_share>=.40 and animal_share>=person_share:
+        return animal,support & ~animal,"animals"
+    # Furniture and unrecognised objects are legal foreground subjects.
+    # Never crop a product to a subset of its recognised parts.
+    if objects and obj_share>=.5:
+        goods=union([v for v in objects if v[0] not in SUPPORT])
+        good_share=float(weighted[goods].sum())/total
+        support_share=float(weighted[support & ~goods].sum())/total
+        if good_share>=.48 and good_share>support_share*1.25:
+            return goods,support & ~goods,"objects"
+        return union(objects),zero,"objects"
+    return None,support,"general"
+
+
+def guarded_people(image,base,subject,support,refinement,portrait):
+    # Start from the tested person pipeline only when the semantic decision
+    # is convincing. If it loses too much of the selected people, use general.
+    alpha=combine(base,subject,support,"people",refinement,portrait)
+    protected=nd.binary_erosion(subject,iterations=max(1,round(max(base.shape)/512))) & (base>.75)
+    if protected.any() and (alpha[protected]>.3).mean()<.94:
+        return base,"general-safety"
+    initial=alpha.copy()
+    try:
+        enhanced=refine_people(image,alpha,refinement,support)
+        ratio=float(enhanced.sum())/max(1,float(alpha.sum()))
+        if .8<ratio<1.2:
+            alpha=enhanced
+        alpha=finish_people(image,alpha)
+        alpha=clear_residue(image,alpha)
+        if refinement!="off":
+            alpha=retain_detail(alpha,base,portrait,support)
+        # In the confident interior, keep source-supported person detail.
+        # Newly recovered material must remain near the detector silhouette.
+        # This bounds accidental growth into similarly coloured backgrounds.
+        distance=nd.distance_transform_edt(~subject)
+        reach=max(3,round(max(base.shape)/128))
+        far=distance>reach
+        alpha[far]=np.minimum(alpha[far],initial[far])
+        interior=nd.binary_erosion(subject,iterations=max(2,round(max(base.shape)/200))) & (base>.72)
+        alpha[interior]=np.maximum(alpha[interior],initial[interior])
+        if not valid_mask(alpha,base.shape) or alpha.sum()<initial.sum()*.78:
+            return initial,"conservative"
+        if protected.any() and (alpha[protected]>.3).mean()<.93:
+            return initial,"conservative"
+        return alpha,"people"
+    except Exception as exc:
+        print("Optional person refinement skipped:",type(exc).__name__,flush=True)
+        return initial,"conservative"
+
+
+def general_cleanup(base,subject,support,mode,refinement):
+    # Preserve the category-independent mask, including transparent objects,
+    # multi-part products and accessories. Remove support only with strong
+    # instance AND independent saliency evidence.
+    a=base.copy()
+    if mode=="animals" and subject is not None:
+        try:
+            a=object_alpha(base,subject,support,refinement)
+            if not valid_mask(a,base.shape) or a.sum()<base.sum()*.65:
+                a=base.copy()
+        except Exception:
+            a=base.copy()
+    if mode=="objects" and subject is not None and support.any():
+        expanded=nd.binary_dilation(subject,iterations=max(2,round(max(base.shape)/250)))
+        unwanted=support&~expanded
+        if a[unwanted].sum()<a.sum()*.38:
+            a*=1-nd.gaussian_filter(unwanted.astype(np.float32),.7)
+    # Remove truly isolated noise, with a tiny size relative to foreground.
+    label,n=nd.label(a>.1,np.ones((3,3)))
+    if n:
+        counts=np.bincount(label.ravel())
+        counts[0]=0
+        rare=(label>0)&(counts[label]<=max(2,round(counts.max()*.000015)))
+        allowed=nd.maximum_filter((label>0)&~rare,3)
+        a[nd.maximum_filter(rare,3)&~allowed]=0
+    a[a<.005]=0
+    return a
+
+
+class IsolatedModels:
+    """Each inference owns its memory. A failed/terminated worker is recoverable."""
+    def __init__(self,image):
+        self.temp=tempfile.TemporaryDirectory(prefix="horje-")
+        self.root=Path(self.temp.name)
+        self.src=self.root/"input.png"
+        image.save(self.src)
+    def __enter__(self): return self
+    def __exit__(self,*args): self.temp.cleanup()
+    def run(self,kind,name,timeout):
+        dst=self.root/("mask.png" if kind=="mask" else "instances.npz")
+        dst.unlink(missing_ok=True)
+        print("Starting",kind,name,flush=True)
+        try:
+            python=os.environ.get("HORJE_DETECTOR_PYTHON",sys.executable) if kind=="detect" else sys.executable
+            subprocess.run([python,str(Path(__file__).resolve()),
+                            "--worker",kind,name,str(self.src),str(dst)],
+                           timeout=timeout,check=True)
+            if kind=="mask":
+                with Image.open(dst) as im:
+                    return np.asarray(im.convert("L"),dtype=np.float32)/255
+            with np.load(dst,allow_pickle=False) as data:
+                return [(int(c),float(q),m.astype(bool)) for c,q,m in zip(data["classes"],data["scores"],data["masks"])]
+        except (subprocess.SubprocessError,OSError,ValueError,KeyError) as exc:
+            print("Optional or failed inference",kind,name,type(exc).__name__,flush=True)
+            return None
+
+
+def worker(kind,name,source,dest):
+    with Image.open(source) as f:
+        im=f.convert("RGB")
+    if kind=="mask":
+        a=predict(im,name)
+        if not valid_mask(a,(im.height,im.width)):
+            raise ValueError("Model produced no usable foreground")
+        Image.fromarray(np.uint8(np.rint(a*255))).save(dest)
     else:
-        if mode != "people" and model_name == "birefnet-portrait":
-            model_name = "birefnet-general"
-        base = predict(image, model_name)
-        portrait = None
-        if mode == "people" and model_name != "birefnet-portrait":
-            try:
-                portrait = predict(image, "birefnet-portrait")
-            except Exception as exc:
-                print("Portrait pass unavailable, using general mask:", type(exc).__name__)
-        cleanup = "general"
-        if mode == "people":
-            alpha = combine(base, subject, support, mode, refinement, portrait)
-            # Subject cleanup is independent of the optional softening setting.
-            enhanced = refine_people(image, alpha, refinement, support)
-            ratio = float(enhanced.sum()) / max(float(alpha.sum()), 1)
-            cleanup = "people"
-            if .8 < ratio < 1.2:
-                alpha = enhanced
-            else:
-                print("Large area change: retaining initial silhouette for spill cleanup.")
-                cleanup = "conservative"
-            alpha = finish_people(image, alpha)
+        items=detect(im)
+        if items:
+            np.savez_compressed(dest,classes=[c for c,q,m in items],scores=[q for c,q,m in items],masks=[m for c,q,m in items])
         else:
-            alpha = object_alpha(base,subject,support,refinement)
-            if subject is not None:
-                cleanup = "instance"
+            np.savez_compressed(dest,classes=[],scores=[],masks=[])
+
+
+def extract(image,source_alpha,model_name,refinement,models,reference=None):
+    shape=(image.height,image.width)
+    original_mask=np.asarray(source_alpha.resize(image.size,Image.Resampling.LANCZOS),dtype=np.float32)/255
+    semi=bool(original_mask.min()<.05 and original_mask.max()>.1)
+    plan=["birefnet-general-lite" if model_name=="birefnet-general-lite" else "birefnet-general",
+          "isnet-general-use","u2net"]
+    first=None
+    used=[]
+    # Fine uses a second independent model. Balanced/off use it only if
+    # necessary; a failed first model cannot prevent fallback.
+    for name in plan:
+        candidate=models.run("mask",name,185)
+        if not valid_mask(candidate,shape):
+            continue
+        used.append(name)
+        if first is None:
+            first=candidate
+            if refinement!="fine" and mask_quality(first)>.55:
+                break
+        else:
+            first=merge_opinions(first,candidate)
+            if mask_quality(first)>.55:
+                break
+    if first is None:
+        if semi and valid_mask(original_mask,shape):
+            return original_mask,"general","source-alpha"
+        raise RuntimeError("No segmentation model returned a usable mask. See model steps in Actions.")
+    items=models.run("detect","yolov8s-seg",145) or []
+    subject,support,mode=classify(first,items)
+    if semi and mode=="people":
+        visible=original_mask>.5
+        if visible.mean()<.9 and (visible & subject).sum()>.63*visible.sum() and (visible & subject).sum()>.7*subject.sum():
+            try:
+                return clear_residue(reference if reference is not None else image,original_mask),"people","existing"
+            except Exception:
+                return original_mask,"people","source-alpha"
     if mode=="people":
-        reference = original.resize(image.size,Image.Resampling.LANCZOS).convert("RGB") if existing else image
-        alpha = clear_residue(reference,alpha)
-    print(ENGINE, "mode", mode, "cleanup", cleanup, "refinement", refinement, flush=True)
-    mask = Image.fromarray(np.uint8(np.rint(alpha*255))).resize(original.size, Image.Resampling.BICUBIC)
-    from PIL import ImageChops
-    if existing:
-        # Apply only the opacity reduction at native resolution.
-        ratio = np.divide(alpha,prior,out=np.ones_like(alpha),where=prior>0)
-        reduction = Image.fromarray(np.uint8(np.rint(ratio*255))).resize(original.size,Image.Resampling.BILINEAR)
-        mask = ImageChops.multiply(source_alpha,reduction)
+        portrait=None
+        if refinement=="fine":
+            p=models.run("mask","birefnet-portrait",185)
+            if valid_mask(p,shape):
+                portrait=p
+        a,cleanup=guarded_people(image,first,subject,support,refinement,portrait)
+        if cleanup=="general-safety":
+            mode="general"
     else:
-        mask = ImageChops.darker(mask, source_alpha)
+        a=general_cleanup(first,subject,support,mode,refinement)
+        cleanup="fallback" if used[0]!=plan[0] else "general"
+    if not valid_mask(a,shape):
+        a,mode,cleanup=first,"general","fallback"
+    if mask_quality(a)<.25:
+        cleanup="review"
+    print("General models used:",",".join(used),flush=True)
+    return a,mode,cleanup
+
+
+def make_output(image,original,model_name,refinement):
+    from PIL import ImageChops
+    source_alpha=original.getchannel("A")
+    with IsolatedModels(image) as models:
+        alpha,mode,cleanup=extract(image,source_alpha,model_name,refinement,models,original.resize(image.size,Image.Resampling.LANCZOS).convert("RGB"))
+    print(ENGINE,"mode",mode,"cleanup",cleanup,"refinement",refinement,flush=True)
+    mask=Image.fromarray(np.uint8(np.rint(np.clip(alpha,0,1)*255))).resize(original.size,Image.Resampling.BICUBIC)
+    if cleanup in {"existing","source-alpha"}:
+        prior=np.asarray(source_alpha.resize(image.size,Image.Resampling.LANCZOS),dtype=np.float32)/255
+        ratio=np.clip(np.divide(alpha,prior,out=np.ones_like(alpha),where=prior>0),0,1)
+        mask=ImageChops.multiply(source_alpha,Image.fromarray(np.uint8(np.rint(ratio*255))).resize(original.size,Image.Resampling.BILINEAR))
+    else:
+        mask=ImageChops.darker(source_alpha,mask)
     if not mask.getbbox():
         raise ValueError("No visible subject found.")
-    if refinement != "off" and original.size == image.size and original.getchannel("A").getextrema()[0]==255:
-        original = edge_color(image,alpha).convert("RGBA")
+    if mode=="people" and refinement!="off":
+        try:
+            original,mask=finish_edges(original,mask)
+        except Exception as exc:
+            print("Optional edge finishing skipped:",type(exc).__name__)
+    elif refinement!="off" and original.size==image.size and source_alpha.getextrema()[0]==255:
+        try:
+            original=edge_color(image,alpha).convert("RGBA")
+        except Exception as exc:
+            print("Optional colour processing skipped:",type(exc).__name__)
     original.putalpha(mask)
-    # Do not leave the source background recoverable under fully clear pixels.
-    original.paste((0,0,0,0), mask=mask.point(lambda a: 255 if a == 0 else 0))
-    metadata = PngImagePlugin.PngInfo()
-    request = os.environ.get("REQUEST_ID","unknown").strip()
-    tag = hashlib.sha256(request.encode()).hexdigest()[:16]
-    metadata.add_text("HORJE", "|".join((ENGINE,tag,mode,cleanup,refinement)))
-    original.save(OUT, format="PNG", compress_level=5,pnginfo=metadata)
+    original.paste((0,0,0,0),mask=mask.point(lambda a:255 if a==0 else 0))
+    metadata=PngImagePlugin.PngInfo()
+    tag=hashlib.sha256(os.environ.get("REQUEST_ID","unknown").strip().encode()).hexdigest()[:16]
+    metadata.add_text("HORJE","|".join((ENGINE,tag,mode,cleanup,refinement)))
+    original.save(OUT,format="PNG",compress_level=5,pnginfo=metadata)
     return mode
+
+
+def self_test():
+    """No weights or network needed; runs before processing each live job."""
+    shape=(160,200)
+    def box(x,y,w,h):
+        a=np.zeros(shape,bool)
+        a[y:y+h,x:x+w]=1
+        return a
+    product=box(45,30,110,110)
+    printed=box(70,70,24,38)
+    table=box(0,130,200,30)
+    image=Image.new("RGB",shape[::-1],"white")
+    source=Image.new("L",shape[::-1],255)
+    class Fake:
+        def __init__(self,masks,items):
+            self.masks=masks; self.items=items; self.calls=[]
+        def run(self,kind,name,timeout):
+            self.calls.append((kind,name))
+            return self.items if kind=="detect" else self.masks.get(name)
+    base=product.astype(np.float32)
+    # Unknown product, printed face, recognised packaging, furniture subject.
+    for detections in ([],[(0,.98,printed)],[(0,.98,printed),(39,.8,product)],[(0,.98,box(56,41,88,88))],[(56,.95,product)]):
+        fake=Fake({"birefnet-general":base,"isnet-general-use":base},detections)
+        a,mode,cleanup=extract(image,source,"birefnet-general","fine",fake)
+        assert mode!="people" and a[40,50]>.95 and a[135,140]>.95 and a[10,10]==0
+    # A recognised product on a separate table and a table as the product.
+    shelf=box(5,140,190,20)
+    a=(product|shelf).astype(np.float32)
+    fake=Fake({"birefnet-general":a,"isnet-general-use":a},[(39,.9,product),(60,.9,shelf)])
+    out,mode,_=extract(image,source,"birefnet-general","fine",fake)
+    assert mode=="objects" and out[40,50]>.95 and out[155,100]<.05
+    # Primary model failure, detector failure, and totally invalid mask.
+    fake=Fake({"birefnet-general":np.zeros(shape),"isnet-general-use":base},None)
+    a,mode,cleanup=extract(image,source,"birefnet-general","balanced",fake)
+    assert cleanup=="fallback" and a[50,50]>.95
+    try:
+        extract(image,source,"birefnet-general","fine",Fake({},[]))
+    except RuntimeError: pass
+    else: raise AssertionError("Missing subject must fail clearly")
+    # Animal with foreground fur outside the detector's outline.
+    animal=box(40,35,110,90); fur=box(30,55,12,22)
+    a=(animal|fur).astype(np.float32)
+    fake=Fake({"birefnet-general":a,"isnet-general-use":a},[(16,.98,animal)])
+    out,mode,_=extract(image,source,"birefnet-general","fine",fake)
+    assert mode=="animals" and out[65,31]>.9
+    # Four people, a background table and a tiny high confidence detection.
+    group=[box(15,35,40,90),box(60,25,42,105),box(105,70,23,55),box(132,30,54,105)]
+    fg=np.logical_or.reduce(group+[table])
+    detections=[(0,.95,m) for m in group]+[(60,.95,table)]
+    subj,sup,mode=classify(fg.astype(np.float32),detections)
+    assert mode=="people" and all((subj&m).sum()==m.sum() for m in group)
+    print(ENGINE,"self-test passed",flush=True)
 
 
 def main():
@@ -587,7 +968,7 @@ def main():
     if not url:
         raise ValueError("INPUT_IMAGE_URL is missing.")
 
-    print(f"HORJE-V8 subject extraction starting, commit={os.environ.get('GITHUB_SHA','local')[:12]}")
+    print(f"HORJE-CORE-1 subject extraction starting, commit={os.environ.get('GITHUB_SHA','local')[:12]}")
     data = download_input(url)
     image, original = prepare_image(data)
     mode = make_output(image, original, MODEL_MAP[model], refinement)
@@ -603,7 +984,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if len(sys.argv)>1 and sys.argv[1]=="--worker":
+            worker(*sys.argv[2:])
+        elif len(sys.argv)>1 and sys.argv[1]=="--self-test":
+            self_test()
+        else:
+            main()
     except Exception as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise
