@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   remove-background:
-    name: HORJE V7 - ${{ inputs.model }}
+    name: HORJE V8 - ${{ inputs.model }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -51,13 +51,13 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Verify HORJE V7 script
+      - name: Verify HORJE V8 script
         run: |
           python - <<'PYTHON'
           from pathlib import Path
           path = Path(".github/scripts/remove_background.py")
           data = path.read_text(encoding="utf-8-sig")
-          if 'ENGINE = "HORJE-V7"' not in data:
+          if 'ENGINE = "HORJE-V8"' not in data:
               raise SystemExit("Wrong script. Replace .github/scripts/remove_background.py on the same branch as this workflow.")
           compile(data, str(path), "exec")
           PYTHON
@@ -86,10 +86,10 @@ jobs:
           key = hashlib.sha256(os.environ["REQUEST_ID"].strip().encode()).hexdigest()[:16]
           with Image.open("output/horje-result.png") as im:
               stamp = im.info.get("HORJE","")
-              if not stamp.startswith("HORJE-V7|" + key + "|"):
+              if not stamp.startswith("HORJE-V8|" + key + "|"):
                   raise SystemExit("Wrong engine or request in PNG.")
               im.verify()
-          print("Verified HORJE-V7", " / ".join(stamp.split("|")[2:]))
+          print("Verified HORJE-V8", " / ".join(stamp.split("|")[2:]))
           PYTHON
 
       - name: Upload result artifact
