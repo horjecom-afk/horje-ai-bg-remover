@@ -1,0 +1,252 @@
+name: HORJE Independent Model Diagnostics
+
+run-name: HORJE BG Removal ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_url:
+        description: Signed temporary image URL from the HORJE website
+        required: true
+        type: string
+      request_id:
+        description: Unique request identifier
+        required: true
+        type: string
+      model:
+        description: BiRefNet model
+        required: true
+        type: choice
+        options:
+          - birefnet-general
+          - birefnet-portrait
+          - birefnet-general-lite
+      subject_mode:
+        description: Target subject category
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - people
+          - product
+          - animals
+          - all
+      refinement:
+        description: Alpha edge refinement
+        required: true
+        type: choice
+        options:
+          - fine
+          - balanced
+          - 'off'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: horje-bg-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+jobs:
+  remove-background:
+    name: HORJE Diagnostic - ${{ inputs.model }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Privacy guard
+        env:
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$REPOSITORY_PRIVATE" != "true" ]; then
+            echo "Diagnostic cutouts can contain private photos. Run in an authorized private repository."
+            exit 1
+          fi
+
+      - name: Check out workflow repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Verify HORJE Subject 3 script
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          path = Path(".github/scripts/remove_background.py")
+          data = path.read_text(encoding="utf-8-sig")
+          if 'ENGINE = "HORJE-SUBJECT-3"' not in data:
+              raise SystemExit("Wrong script. Replace .github/scripts/remove_background.py on the same branch as this workflow.")
+          compile(data, str(path), "exec")
+          PYTHON
+      - name: Install core CPU segmentation dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "opencv-python-headless<4.12"
+
+      - name: Test fusion, recovery, edges and fallback
+        run: python .github/scripts/remove_background.py --self-test
+
+      - name: Install optional instance detector
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          python -m venv "$RUNNER_TEMP/horje-detector"
+          "$RUNNER_TEMP/horje-detector/bin/python" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/horje-detector/bin/python" -m pip install "ultralytics==8.3.70" "numpy<2" "opencv-python<4.12" "scipy>=1.11,<1.16" "Pillow==11.1.0"
+
+      - name: Compare independent segmentation masks
+        env:
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          YOLO_CONFIG_DIR: /tmp/horje-yolo
+          HORJE_DETECTOR_PYTHON: ${{ runner.temp }}/horje-detector/bin/python
+        run: |
+          python -u - <<'PYTHON'
+          import os, json, hashlib, time, importlib.util
+          from pathlib import Path
+          from PIL import Image, ImageChops, ImageDraw, PngImagePlugin
+          import numpy as np
+
+          spec=importlib.util.spec_from_file_location("horje", ".github/scripts/remove_background.py")
+          core=importlib.util.module_from_spec(spec);spec.loader.exec_module(core)
+          event=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          inputs=event["inputs"]
+          requested=inputs.get("subject_mode","auto")
+          model=inputs.get("model","birefnet-general")
+          level=inputs.get("refinement","fine")
+          # Never print the signed URL or the source image.
+          image,original=core.prepare_image(core.download_input(inputs["image_url"].strip()))
+          shape=(image.height,image.width)
+          root=Path("diagnostics");root.mkdir(exist_ok=True)
+          masks={};items=[];report={"engine":core.ENGINE,"requested":requested,"model":model,"refinement":level,"input_size":list(original.size),"inference_size":list(image.size),"models":{},"instances":[]}
+          preview=[]
+          def save_candidate(name,mask,add_preview=True,refine=False):
+              if not core.valid_mask(mask,shape):return False
+              m=Image.fromarray(np.uint8(np.rint(np.clip(mask,0,1)*255)),"L")
+              m.save(root/(name+"-mask.png"))
+              # Diagnostic cutouts stay at inference resolution to bound storage.
+              src=original.resize(image.size,Image.Resampling.LANCZOS)
+              original_alpha=src.getchannel("A")
+              m=ImageChops.darker(m,original_alpha)
+              if refine:
+                  src,m=core.native_edges(src,m,level)
+                  m=ImageChops.darker(m,original_alpha)
+              src.putalpha(m);src.paste((0,0,0,0),mask=m.point(lambda a:255 if a==0 else 0))
+              src.save(root/(name+"-cutout.png"))
+              a=np.array(m)
+              count=a.size
+              report["models"][name]={"status":"ok","opaque_pct":round(100*np.count_nonzero(a==255)/count,2),"partial_pct":round(100*np.count_nonzero((a>0)&(a<255))/count,2),"transparent_pct":round(100*np.count_nonzero(a==0)/count,2)}
+              if add_preview:preview.append((name,src.copy(),m.copy()))
+              print(name,report["models"][name],flush=True)
+              return True
+
+          with core.IsolatedModels(image) as runner:
+              # Diagnostic workflow only: enough time for independent model runs.
+              runner.deadline=time.monotonic()+1500
+              generic=["birefnet-general","isnet-general-use","u2net"]
+              if model=="birefnet-general-lite":generic.insert(0,model)
+              for name in generic:
+                  start=time.monotonic()
+                  a=runner.run("mask",name,200)
+                  if save_candidate(name,a):masks[("mask",name)]=a
+                  else:report["models"][name]={"status":"failed_or_no_mask"}
+                  report["models"][name]["seconds"]=round(time.monotonic()-start,1)
+              raw=next((masks[("mask",name)] for name in generic if ("mask",name) in masks),None)
+              found=runner.run("detect","yolov8s-seg",160)
+              items=found or []
+              report["detector_status"]="failed" if found is None else "ok"
+              for index,(cls,confidence,m) in enumerate(items):
+                  if m.shape!=shape:continue
+                  rows,cols=np.nonzero(m)
+                  if not len(rows):continue
+                  item_name=f"instance-{index:02d}-class-{cls}"
+                  record={"index":index,"class_id":int(cls),"confidence":round(float(confidence),4),"pixels":int(m.sum()),"bbox_xyxy":[int(cols.min()),int(rows.min()),int(cols.max()+1),int(rows.max()+1)]}
+                  report["instances"].append(record)
+                  save_candidate(item_name,m.astype(np.float32),False)
+              if items:
+                  person=core.instance_union(items,shape,"people")
+                  animals=core.instance_union(items,shape,"animals")
+                  if person.any():save_candidate("yolo-all-people",person.astype(np.float32))
+                  if animals.any():save_candidate("yolo-all-animals",animals.astype(np.float32))
+                  support=core.union([m for c,q,m in items if c in core.SUPPORT and m.shape==shape],shape)
+                  if support.any():save_candidate("yolo-furniture",support.astype(np.float32))
+              # On a people test, always test all human-specific models even if YOLO
+              # misses the people. On Auto, include them for unknown/no-detection scenes.
+              people_test=requested=="people" or (requested=="auto" and (not items or any(c==0 for c,q,m in items)))
+              animal_test=requested=="animals" or (requested=="auto" and any(14<=c<=23 for c,q,m in items))
+              for kind,name,timeout in (
+                  ([("mask","u2net_human_seg",180),("mask","birefnet-portrait",200),("semantic","people",130)] if people_test else [])
+                  +([("semantic","animals",130)] if animal_test else [])):
+                  start=time.monotonic()
+                  a=runner.run(kind,name,timeout)
+                  label=("lraspp-"+name) if kind=="semantic" else name
+                  if save_candidate(label,a):masks[(kind,name)]=a
+                  else:report["models"][label]={"status":"failed_or_no_mask"}
+                  report["models"][label]["seconds"]=round(time.monotonic()-start,1)
+
+          class Replay:
+              """Replay exact production mask combination without rerunning networks."""
+              def run(self,kind,name,timeout):
+                  return found if kind=="detect" else masks.get((kind,name))
+
+          try:
+              fused,route,cleanup=core.extract(image,original.getchannel("A"),model,level,Replay(),requested=requested)
+              report["production_replay"]={"route":route,"cleanup":cleanup}
+              save_candidate("production-before-edge-refinement",fused)
+              save_candidate("production-after-edge-refinement",fused,refine=(level!="off" and cleanup!="source-alpha"))
+          except Exception as exc:
+              report["production_replay"]={"status":"failed","error_type":type(exc).__name__}
+              print("Production replay failed:",type(exc).__name__,flush=True)
+
+          # Build a readable contact sheet: each cutout and alpha mask side-by-side.
+          # Individual full-size masks are available separately.
+          if preview:
+              width=750; cell_h=260
+              sheet=Image.new("RGB",(width,cell_h*len(preview)),"#ecf0f3")
+              draw=ImageDraw.Draw(sheet)
+              for idx,(name,cut,mask) in enumerate(preview):
+                  y=idx*cell_h
+                  draw.text((14,y+8),name,fill="#1c2730")
+                  cut.thumbnail((350,225));mask.thumbnail((350,225))
+                  for x0 in range(0,350,16):
+                      for y0 in range(0,225,16):
+                          color="#c7cbd0" if ((x0//16+y0//16)%2) else "#f6f7f8"
+                          draw.rectangle((14+x0,y+26+y0,14+min(x0+15,349),y+26+min(y0+15,224)),fill=color)
+                  sheet.paste(cut,(14+(350-cut.width)//2,y+26+(225-cut.height)//2),cut)
+                  sheet.paste(mask.convert("RGB"),(385+(350-mask.width)//2,y+26+(225-mask.height)//2))
+              sheet.save(root/"comparison.jpg",quality=90)
+          report["comparison_note"]="Independent masks are not ground truth. Compare with original photograph; opaque/partial ratios are descriptive, not accuracy metrics."
+          (root/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+          # The existing website expects this filename and artifact. Return a raw
+          # general-model result explicitly stamped DIAGNOSTIC, not a new production build.
+          if raw is None:raise RuntimeError("No general model returned a mask; see diagnostic artifact.")
+          m=Image.fromarray(np.uint8(np.rint(raw*255)),"L").resize(original.size,Image.Resampling.BICUBIC)
+          m=ImageChops.darker(original.getchannel("A"),m)
+          original.putalpha(m);original.paste((0,0,0,0),mask=m.point(lambda a:255 if a==0 else 0))
+          info=PngImagePlugin.PngInfo();key=hashlib.sha256(inputs["request_id"].strip().encode()).hexdigest()[:16]
+          info.add_text("HORJE",f"{core.ENGINE}|{key}|diagnostic|review|{level}")
+          Path("output").mkdir(exist_ok=True);original.save("output/horje-result.png",pnginfo=info,compress_level=5)
+          print("Independent diagnostic masks exported. Restore original workflow after test.",flush=True)
+          PYTHON
+
+      - name: Upload diagnostic masks and report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: HORJE-Model-Diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: HORJE-Background-Removed
+          path: output/horje-result.png
+          if-no-files-found: error
+          retention-days: 1
