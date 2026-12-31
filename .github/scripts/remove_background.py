@@ -1,6 +1,6 @@
 import hashlib
 import json
-ENGINE = "HORJE-UNIVERSAL-2"
+ENGINE = "HORJE-SUBJECT-3"
 import io
 import os
 import sys
@@ -32,6 +32,7 @@ MODEL_MAP = {
     "birefnet-general-lite": "birefnet-general-lite",
 }
 REFINEMENTS = {"fine", "balanced", "off"}
+SUBJECT_MODES = {"auto","people","product","animals","all"}
 
 SUPPORT = {13, 56, 57, 59, 60}
 
@@ -84,6 +85,109 @@ def detect(image):
         return []
     return [(int(c), float(q), m.cpu().numpy() > .5)
             for c, q, m in zip(result.boxes.cls, result.boxes.conf, result.masks.data)]
+
+
+
+def semantic_predict(image,mode):
+    # Independent semantic (class-based) model: foreground furniture is
+    # NOT a person, unlike a general saliency model. Optional CPU worker.
+    import torch
+    from torchvision.models.segmentation import lraspp_mobilenet_v3_large, LRASPP_MobileNet_V3_Large_Weights
+    torch.set_num_threads(1)
+    weights=LRASPP_MobileNet_V3_Large_Weights.DEFAULT
+    net=lraspp_mobilenet_v3_large(weights=weights).eval()
+    classes=weights.meta["categories"]
+    wanted={"person"} if mode=="people" else {"bird","cat","cow","dog","horse","sheep"}
+    indices=[i for i,c in enumerate(classes) if c in wanted]
+    with torch.inference_mode():
+        logits=net(weights.transforms()(image).unsqueeze(0))["out"]
+        probabilities=logits.softmax(dim=1)[:,indices].sum(dim=1)[0]
+    return np.asarray(Image.fromarray(probabilities.cpu().numpy()).resize(image.size,Image.Resampling.BILINEAR),dtype=np.float32).clip(0,1)
+
+def instance_union(items,shape,mode):
+    return union([m for c,q,m in items if m.shape==shape and q>=.25 and m.sum()>=max(5,m.size*.00010)
+                  and (c==0 if mode=="people" else 14<=c<=23)],shape)
+
+def category_matte(general,instance,human=None,semantic=None,support=None,fine=True):
+    """Class evidence gates saliency. A salient bench touching the person
+    cannot become foreground merely because ALL general models agree."""
+    shape=general.shape
+    zero=np.zeros(shape,np.float32)
+    human=human if human is not None else zero
+    semantic=semantic if semantic is not None else zero
+    support=np.zeros(shape,bool) if support is None else support
+    has_i=instance.any()
+    has_h=bool((human>.35).any())
+    has_s=bool((semantic>.35).any())
+    if not (has_i or has_h or has_s):
+        raise RuntimeError("No target of the selected category could be verified.")
+    radius=max(2,round(max(shape)/240))
+    if has_i:
+        dist=nd.distance_transform_edt(~instance)
+        core=nd.binary_erosion(instance,iterations=max(1,radius//2),border_value=1)
+        # Narrow soft boundary, using the strongest of the specialised
+        # and general masks. The general model can never expand alone.
+        near=dist<=radius*1.7
+        soft=np.maximum.reduce([general,human,semantic])
+        alpha=np.where(near,soft*np.clip(1-dist/(radius*2.0),0,1),0)
+        if has_h or has_s:
+            # General saliency must not paint the outside of a person's
+            # silhouette when the specialised masks say it is background.
+            category=np.maximum(human,semantic)
+            outside=~instance
+            alpha[outside]*=np.clip(category[outside]*3,0,1)
+        alpha[instance]=np.maximum(alpha[instance],.78)
+        alpha[core]=np.maximum(alpha[core],.98)
+        # Recover head coverings, fingers, hair and missed people when
+        # independently supported by the human and class-based networks.
+        if has_h and has_s:
+            independent=(human>.44)&(semantic>.26)
+            alpha[independent]=np.maximum(alpha[independent],human[independent]*np.clip(semantic[independent]*2.5,0,1))
+            confirmed=(human>.78)&(semantic>.57)
+            alpha[confirmed]=np.maximum(alpha[confirmed],.96)
+            # A broad, boundary-connected region contradicted by two
+            # human-specific networks is unlikely to be clothing. Small
+            # holes are preserved rather than cutting fabric or skin.
+            conflict=instance&(human<.10)&(semantic<.10)
+            labels,count=nd.label(conflict,np.ones((3,3)))
+            if count:
+                areas=np.bincount(labels.ravel());areas[0]=0
+                boundary=instance&~nd.binary_erosion(instance,iterations=radius,border_value=1)
+                contact=np.bincount(labels[boundary],minlength=count+1)
+                bad=(areas>=max(25,int(instance.sum()*.005)))&(contact>0);bad[0]=False
+                alpha[bad[labels]]=0
+        elif has_h:
+            # Human model alone can restore near-by missing fine details,
+            # but must not reintroduce a wide bench between the people.
+            extension=(dist<=radius*4)&(human>.65)&~support
+            alpha[extension]=np.maximum(alpha[extension],human[extension]*np.clip(1-dist[extension]/(radius*5),.35,1))
+        elif has_s:
+            extension=(semantic>.62)&(general>.45)
+            alpha[extension]=np.maximum(alpha[extension],semantic[extension]*general[extension])
+    elif has_h:
+        # A dedicated human mask is preferable to generic saliency when
+        # the instance detector is unavailable.
+        alpha=human.copy()
+        if has_s:
+            alpha*=np.clip(semantic*3+.12,0,1)
+            alpha=np.maximum(alpha,np.minimum(semantic,general)*.9)
+    else:
+        # Semantic-only fallback: preserve category, even if edge precision
+        # is worse. Never silently substitute every salient object.
+        alpha=semantic.copy()
+        alpha*=np.clip(general*1.5+.25,0,1)
+    # Identified furniture is removed outside actual target masks, even if
+    # it touches clothing. Only independent semantic/human evidence can
+    # override a support detection.
+    if support.any():
+        trusted=instance | ((human>.66)&(semantic>.45))
+        if not has_i and has_h and not has_s:trusted=human>.82
+        reject=support&~nd.binary_dilation(trusted,iterations=1)
+        alpha[reject]=0
+    alpha=np.clip(alpha,0,1).astype(np.float32)
+    alpha[alpha<.025]=0
+    if not valid_mask(alpha,shape):raise RuntimeError("No usable target mask. Try Auto or All Subjects.")
+    return alpha
 
 
 def valid_mask(mask,shape):
@@ -146,7 +250,9 @@ def semantic_route(base,items):
         printed=(yp.min()>y.min()+margin and yp.max()<y.max()-margin
                  and xp.min()>x.min()+margin and xp.max()<x.max()-margin
                  and salient.sum()/rect>.80 and ps<.87)
-    if not printed and ps>=.40 and (ps>=gs*.9 or ps>=.65):
+    group_count=sum(1 for c,q,m in candidates if c==0 and q>=.35)
+    human_scene=(ps>=.40 and (ps>=gs*.9 or ps>=.65)) or (group_count>=2 and ps>=.28 and ps>=gs*.75)
+    if not printed and human_scene:
         # Pets held by people and attached accessories remain eligible.
         return "people",persons|pets,support & ~(persons|pets)
     if as_>=.40 and as_>=ps: return "animals",pets,support&~pets
@@ -281,15 +387,15 @@ class IsolatedModels:
             print("Inference budget reached; keeping available masks",flush=True)
             return None
         timeout=min(timeout,remaining)
-        dst=self.root/("mask.png" if kind=="mask" else "instances.npz")
+        dst=self.root/("mask.png" if kind in {"mask","semantic"} else "instances.npz")
         dst.unlink(missing_ok=True)
         print("Starting",kind,name,flush=True)
         try:
-            python=os.environ.get("HORJE_DETECTOR_PYTHON",sys.executable) if kind=="detect" else sys.executable
+            python=os.environ.get("HORJE_DETECTOR_PYTHON",sys.executable) if kind in {"detect","semantic"} else sys.executable
             subprocess.run([python,str(Path(__file__).resolve()),
                             "--worker",kind,name,str(self.src),str(dst)],
                            timeout=timeout,check=True)
-            if kind=="mask":
+            if kind in {"mask","semantic"}:
                 with Image.open(dst) as im:
                     return np.asarray(im.convert("L"),dtype=np.float32)/255
             with np.load(dst,allow_pickle=False) as data:
@@ -302,8 +408,8 @@ class IsolatedModels:
 def worker(kind,name,source,dest):
     with Image.open(source) as f:
         im=f.convert("RGB")
-    if kind=="mask":
-        a=predict(im,name)
+    if kind in {"mask","semantic"}:
+        a=predict(im,name) if kind=="mask" else semantic_predict(im,name)
         if not valid_mask(a,(im.height,im.width)):
             raise ValueError("Model produced no usable foreground")
         Image.fromarray(np.uint8(np.rint(a*255))).save(dest)
@@ -316,67 +422,122 @@ def worker(kind,name,source,dest):
 
 
 
-def extract(image,source_alpha,model_name,refinement,models,reference=None):
+def extract(image,source_alpha,model_name,refinement,models,reference=None,requested="auto"):
     shape=(image.height,image.width)
+    if requested not in SUBJECT_MODES:raise ValueError("Invalid subject mode.")
     prior=np.asarray(source_alpha.resize(image.size,Image.Resampling.LANCZOS),dtype=np.float32)/255
     semi=bool(prior.min()<.025 and (prior<.025).mean()>.025 and prior.max()>.25)
     primary="birefnet-general-lite" if model_name=="birefnet-general-lite" else "birefnet-general"
     masks=[]; names=[]
+    def predict_valid(kind,name,timeout):
+        result=models.run(kind,name,timeout)
+        return result if valid_mask(result,shape) else None
     def infer(name,timeout=165):
         if name in names:return
-        result=models.run("mask",name,timeout)
-        if valid_mask(result,shape):
-            masks.append(result);names.append(name)
+        result=predict_valid("mask",name,timeout)
+        if result is not None:masks.append(result);names.append(name)
+    # Explicit people processing prioritises the dedicated human model
+    # before the expensive generic models, so the time budget cannot
+    # silently starve it.
+    human=None
+    if requested=="people":
+        human=predict_valid("mask","u2net_human_seg",145)
     infer(primary)
-    if refinement=="fine" or not masks or quality(masks[0])<.55:infer("isnet-general-use",150)
-    if not masks or quality(masks[0])<.55:infer("u2net",125)
+    if not masks:infer("isnet-general-use",135)
+    if not masks:infer("u2net",100)
+    base=masks[0] if masks else np.zeros(shape,np.float32)
+    items=[] if requested=="all" else (models.run("detect","yolov8s-seg",110) or [])
+    route,subject,support=semantic_route(base,items)
+    semantic=None
+    # If the optional instance detector is unavailable, Auto can still
+    # recognise a probable person using two independent category masks.
+    # Avoid trying this on a nearly rectangular product/poster silhouette.
+    if requested=="auto" and not items and masks:
+        fg=base>.48
+        ys,xs=np.where(fg)
+        rectangular=bool(len(ys) and fg.sum()/((ys.max()-ys.min()+1)*(xs.max()-xs.min()+1))>.9)
+        if not rectangular:
+            human=predict_valid("mask","u2net_human_seg",120)
+            if human is not None:
+                semantic=predict_valid("semantic","people",100)
+                if semantic is not None:
+                    cat=(human>.52)&(semantic>.42)
+                    if (cat&fg).sum()>.48*max(1,fg.sum()) and (cat&fg).sum()>.65*max(1,cat.sum()):
+                        route="people"
+    if requested=="people":route="people"
+    elif requested=="animals":route="animals"
+    elif requested=="all":route="all"
+    elif requested=="product" and route in {"people","animals"}:
+        route="general";subject=np.zeros(shape,bool);support=np.zeros(shape,bool)
+    # For Auto, a convincing person classification MUST go through the
+    # human-specific mask path, not generic foreground fusion.
+    if route in {"people","animals"}:
+        instance=instance_union(items,shape,route)
+        support=union([m for c,q,m in items if c in SUPPORT and m.shape==shape and q>=.24],shape)
+        if route=="people" and human is None:
+            human=predict_valid("mask","u2net_human_seg",145)
+        if semantic is None:semantic=predict_valid("semantic",route,105)
+        if not masks:
+            base=human if human is not None else (semantic if semantic is not None else instance.astype(np.float32))
+        try:
+            a=category_matte(base,instance,human,semantic,support,refinement=="fine")
+        except RuntimeError:
+            if requested!="auto":raise
+            # Auto can continue with generic segmentation if all category
+            # signals fail; report that the fallback needs review.
+            if not masks:raise
+            a=base.copy();route="general"; cleanup="review"
+        else:
+            cleanup="category" if (instance.any() and (human is not None or semantic is not None)) else "review"
+        # For already transparent images, do not restore the original
+        # mask after category filtering: it could still include furniture.
+        a=np.minimum(a,prior)
+        if not valid_mask(a,shape):raise RuntimeError("No visible target after applying source transparency.")
+        print("Category route:",route,"status:",cleanup,flush=True)
+        return a,route,cleanup
     if not masks:
         if semi and valid_mask(prior,shape):return prior,"general","source-alpha"
         raise RuntimeError("No usable segmentation mask. Review the GitHub runner model logs.")
-    if len(masks)==1 and refinement=="fine":infer("u2net",125)
-    # Prefer a plausible nondegenerate alternate over an all-frame or
-    # nearly empty first mask, but still retain it as disagreement evidence.
+    if refinement=="fine" or quality(base)<.55:infer("isnet-general-use",135)
+    if len(masks)==1 and refinement=="fine":infer("u2net",110)
     if quality(masks[0])<.35:
         best=max(range(len(masks)),key=lambda i:quality(masks[i]))
         if quality(masks[best])>.6:
             masks[0],masks[best]=masks[best],masks[0]
             names[0],names[best]=names[best],names[0]
     base=masks[0]
-    items=models.run("detect","yolov8s-seg",110) or []
-    route=np.maximum.reduce(masks)
-    mode,subject,support=semantic_route(route,items)
     disagree=len(masks)>1 and needs_arbitration(masks[0],masks[1])
-    # Independent portrait evidence is helpful only for a convincing people
-    # scene. Third general model arbitrates substantial disagreements.
-    if refinement=="fine":
-        if mode=="people":
-            infer("birefnet-portrait",145)
-        elif disagree:
-            infer("u2net",125)
-    if refinement=="off":
-        a=base.copy()
-    else:
-        a=fuse_masks(masks,subject,support,mode)
+    if refinement=="fine" and disagree:infer("u2net",110)
+    # Product mode deliberately retains unrecognised packaging and products.
+    # Recognised furniture is a valid product if the main subject is furniture.
+    if route=="all":
+        subject=np.zeros(shape,bool);support=np.zeros(shape,bool)
+    elif requested=="product":
+        obj=union([m for c,q,m in items if c!=0 and not 14<=c<=23 and c not in SUPPORT and m.shape==shape and q>=.30],shape)
+        if obj.any():
+            weights=np.maximum(base-.25,0)
+            if weights[obj].sum()>.4*max(1,weights.sum()):
+                subject=obj;support=union([m for c,q,m in items if c in SUPPORT and q>=.25 and m.shape==shape],shape)&~obj
+                route="objects"
+        elif route=="general":
+            subject=np.zeros(shape,bool);support=np.zeros(shape,bool)
+    a=base.copy() if refinement=="off" else fuse_masks(masks,subject,support,route)
     if semi:
-        # Never resurrect transparent pixels or degrade existing cutouts.
-        # Preserve the original matte if it already defines the subject.
-        if agreement(prior,a)>.85:
-            return prior,mode,"source-alpha"
+        if requested in {"auto","all"} and agreement(prior,a)>.85:return prior,route,"source-alpha"
         a=np.minimum(a,prior)
     cleanup="general" if names[0]==primary else "fallback"
     if not valid_mask(a,shape):
-        a=np.minimum(base,prior) if semi else base
+        a=np.minimum(base,prior) if semi else base;cleanup="review"
+    if quality(a)<.4 or disagree or (len(masks)<2 and refinement=="fine") or (requested=="product" and route=="general"):
         cleanup="review"
-    if quality(a)<.4 or disagree or len(masks)<2 and refinement=="fine":
-        cleanup="review"
-    print("Models:",",".join(names),"mode:",mode,"quality status:",cleanup,flush=True)
-    return a,mode,cleanup
+    print("Models:",",".join(names),"mode:",route,"quality status:",cleanup,flush=True)
+    return a,route,cleanup
 
-def make_output(image,original,model_name,refinement):
+def make_output(image,original,model_name,refinement,requested="auto"):
     from PIL import ImageChops
     prior=original.getchannel("A")
     with IsolatedModels(image) as models:
-        alpha,mode,cleanup=extract(image,prior,model_name,refinement,models)
+        alpha,mode,cleanup=extract(image,prior,model_name,refinement,models,requested=requested)
     mask=Image.fromarray(np.uint8(np.rint(np.clip(alpha,0,1)*255))).resize(original.size,Image.Resampling.BICUBIC)
     mask=prior.copy() if cleanup=="source-alpha" else ImageChops.darker(prior,mask)
     if not mask.getbbox():raise ValueError("No visible foreground found.")
@@ -403,9 +564,9 @@ def self_test():
         def run(self,kind,name,timeout):
             self.calls.append(name)
             return self.items if kind=="detect" else self.masks.get(name)
-    def run(a,b,items,third=None,portrait=None):
-        fake=Fake({"birefnet-general":f(a),"isnet-general-use":f(b),"u2net":None if third is None else f(third),"birefnet-portrait":None if portrait is None else f(portrait)},items)
-        return extract(image,source,"birefnet-general","fine",fake)
+    def run(a,b,items,third=None,portrait=None,semantic=None,requested="auto"):
+        fake=Fake({"birefnet-general":f(a),"isnet-general-use":f(b),"u2net":None if third is None else f(third),"u2net_human_seg":None if portrait is None else f(portrait),"people":None if portrait is None else f(portrait),"animals":None if semantic is None else f(semantic)},items)
+        return extract(image,source,"birefnet-general","fine",fake,requested=requested)
     product=box(45,30,110,110);printed=box(70,70,24,38)
     for items in ([],[(0,.98,printed)],[(0,.98,printed),(39,.8,product)],[(56,.95,product)]):
         a,mode,_=run(product,product,items)
@@ -421,8 +582,33 @@ def self_test():
     assert mode=="people" and a[53,75]>.9 and a[20,75]>.9 and a[148,5]<.2
     assert all((a[m]>.5).mean()>.98 for m in group)
     animal=box(40,35,110,90);fur=box(30,55,12,22)
-    a,mode,_=run(animal,animal|fur,[(16,.98,animal)],third=animal|fur)
+    a,mode,_=run(animal|fur,animal|fur,[(16,.98,animal)],third=animal|fur,semantic=animal|fur)
     assert mode=="animals" and a[65,31]>.9
+    # Family seated on an UNrecognised bench: every general mask includes
+    # the bench, but human and instance evidence agree it is not a person.
+    bench=box(0,100,200,45)
+    family=fg|head
+    for explicit in ("auto","people"):
+        for detected_bench in ([],[(13,.95,bench&~family)]):
+            a,mode,_=run(family|bench,family|bench,[(0,.95,m) for m in group]+detected_bench,portrait=family,requested=explicit)
+            assert mode=="people" and a[139,2]==0 and a[110,104]<.1
+            assert a[20,75]>.9 and all((a[m]>.5).mean()>.98 for m in group)
+    # When the uploaded PNG already contains the bench, never restore its
+    # original alpha after the category selection.
+    dirty=Image.fromarray(np.uint8((family|bench)*255))
+    fake=Fake({"birefnet-general":f(family|bench),"u2net_human_seg":f(family),"people":f(family)},[(0,.95,m) for m in group])
+    a,_,_=extract(image,dirty,"birefnet-general","fine",fake,requested="people")
+    assert a[139,2]==0
+    # Detector unavailable: dedicated human model still excludes furniture.
+    a,mode,_=run(family|bench,family|bench,[],portrait=family,requested="people")
+    assert mode=="people" and a[139,2]==0 and a[20,75]>.9
+    # Explicit category with no category evidence must not return the bench.
+    try:run(bench,bench,[],requested="people")
+    except RuntimeError:pass
+    else:raise AssertionError("Unverified category must fail")
+    # All Subjects retains the salient bench by design.
+    a,mode,_=run(family|bench,family|bench,[(0,.95,m) for m in group],requested="all")
+    assert mode=="all" and a[139,2]>.9
     # Tiny but visually obvious false islands trigger a third opinion.
     fragment=box(8,140,6,4)
     a,_,_=run(product|fragment,product,[],third=product)
@@ -457,6 +643,7 @@ def main():
     request_id = os.environ.get("REQUEST_ID", "unknown").strip()
     model = os.environ.get("MODEL_NAME", "birefnet-general").strip()
     refinement = os.environ.get("REFINEMENT", "fine").strip().lower()
+    requested = os.environ.get("SUBJECT_MODE", "auto").strip().lower()
     if model not in MODEL_MAP:
         raise ValueError("Unsupported BiRefNet model.")
     if refinement not in REFINEMENTS:
@@ -464,10 +651,10 @@ def main():
     if not url:
         raise ValueError("INPUT_IMAGE_URL is missing.")
 
-    print(f"HORJE-UNIVERSAL-2 subject extraction starting, commit={os.environ.get('GITHUB_SHA','local')[:12]}")
+    print(f"HORJE-SUBJECT-3 subject extraction starting, commit={os.environ.get('GITHUB_SHA','local')[:12]}")
     data = download_input(url)
     image, original = prepare_image(data)
-    mode = make_output(image, original, MODEL_MAP[model], refinement)
+    mode = make_output(image, original, MODEL_MAP[model], refinement, requested)
     print(f"Extraction mode: {mode}")
     print(f"Input dimensions: {original.width}x{original.height}")
     print(f"Output: {OUT} ({OUT.stat().st_size} bytes)")
