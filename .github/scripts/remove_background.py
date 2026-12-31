@@ -1,6 +1,6 @@
 import hashlib
 import json
-ENGINE = "HORJE-V7"
+ENGINE = "HORJE-V8"
 import io
 import os
 import sys
@@ -55,6 +55,9 @@ def prepare_image(data):
     with Image.open(io.BytesIO(data)) as im:
         if im.width * im.height > MAX_PIXELS:
             raise ValueError("Image exceeds 50 megapixels.")
+        if getattr(im,"is_animated",False):
+            print("Animated input: extracting the first frame as a still PNG")
+            im.seek(0)
         original = ImageOps.exif_transpose(im).convert("RGBA")
     small = original.copy()
     small.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
@@ -423,38 +426,137 @@ def edge_color(image, alpha):
     return Image.fromarray(np.uint8(np.clip(np.rint(result),0,255)))
 
 
+def clear_residue(image, alpha):
+    """Trim repeated, flat, low-chroma background patches on a person mask."""
+    scale = max(alpha.shape)/2048
+    if scale < .12 or not np.any(alpha>.8):
+        return alpha
+    distance = nd.distance_transform_edt(alpha>.45)
+    yy,xx = np.nonzero(alpha>.1)
+    depth = distance[yy,xx]/scale
+    edge = (depth>1)&(depth<=9)
+    core = depth>48
+    if min(edge.sum(),core.sum())<150:
+        return alpha
+    pix = np.asarray(image)[yy,xx,:3].astype(np.float32)
+    r,g,b = pix.T
+    light = (r+2*g+b)*.25
+    # Large colour differences across a narrow edge often indicate a
+    # separate accessory. Preserve independent foreground pieces.
+    components,_ = nd.label(alpha>.3, np.ones((3,3)))
+    sizes = np.bincount(components.ravel())
+    sizes[0] = 0
+    main = sizes.argmax()
+    component = components[yy,xx]
+    dominant = component==main
+    if sizes[main]<.67*len(yy):
+        return alpha
+    edge &= dominant
+    core &= dominant
+    if min(edge.sum(),core.sum())<150:
+        return alpha
+    # Compare chroma across brightness levels to include shadows.
+    idx = tuple(np.clip(np.floor((channel+128)/8),0,31).astype(int)
+                for channel in (light-128,r-g,g-b))
+    def distribution(region):
+        hist = np.zeros((32,32,32))
+        np.add.at(hist,tuple(k[region] for k in idx),1)
+        return nd.uniform_filter(hist,(5,3,3),mode='constant')*45/region.sum()
+    outer,inner = distribution(edge),distribution(core)
+    score = outer[idx]
+    rare = score > 10*inner[idx]+.015
+    grey = (np.ptp(pix,axis=1)<48)&(light>55)&(light<208)
+    seed = rare & grey & edge & (score>.04)
+    if seed.sum()<edge.sum()*.04:
+        return alpha
+    # Avoid acting on a single small accessory.
+    zones = np.unique((yy[seed]//max(1,round(180*scale)))*32+xx[seed]//max(1,round(180*scale)))
+    if zones.size<4:
+        return alpha
+    ok = dominant & grey & (depth<56) & (score>4*inner[idx]+.005)
+    candidate = np.zeros(alpha.shape,bool)
+    candidate[yy,xx] = ok
+    seeds = np.zeros_like(candidate)
+    seeds[yy,xx] = seed
+    regions = nd.binary_propagation(seeds,mask=candidate)
+    labels,n = nd.label(regions)
+    areas = np.bincount(labels.ravel())
+    retain = areas > max(5,round(50*scale*scale))
+    retain[0] = False
+    regions = retain[labels]
+    if regions.sum()>.09*len(yy) or not regions.any():
+        return alpha
+    fade = nd.gaussian_filter(regions.astype(np.float32),max(.48,.65*scale))
+    result = alpha * np.clip(1.06-1.25*fade,0,1)
+    # Remove specks split off during cleanup, leaving the original
+    # detached elements untouched. Keep a feather around retained hair.
+    pieces,_ = nd.label(result>.3,np.ones((3,3)))
+    counts = np.bincount(pieces.ravel())
+    small = (counts[pieces]<max(8,350*scale**2)) & (pieces>0)
+    around = nd.maximum_filter(regions,2*max(1,round(6*scale))+1)
+    broken = np.unique(pieces[small & around & (components==main)])
+    discard = np.isin(pieces,broken)
+    safe = nd.maximum_filter((pieces>0)&~discard,3)
+    result[nd.maximum_filter(discard,5)&~safe] = 0
+    result[(components!=main)&(components>0)] = alpha[(components!=main)&(components>0)]
+    result[around & ~safe & (result<=.3)] = 0
+    return result
+
+
 def make_output(image, original, model_name, refinement):
     subject, support, mode = select(detect(image), (image.height, image.width))
-    if mode != "people" and model_name == "birefnet-portrait":
-        model_name = "birefnet-general"
-    base = predict(image, model_name)
-    portrait = None
-    if mode == "people" and model_name != "birefnet-portrait":
-        try:
-            portrait = predict(image, "birefnet-portrait")
-        except Exception as exc:
-            print("Portrait pass unavailable, using general mask:", type(exc).__name__)
-    cleanup = "general"
-    if mode == "people":
-        alpha = combine(base, subject, support, mode, refinement, portrait)
-        # Subject cleanup is independent of the optional softening setting.
-        enhanced = refine_people(image, alpha, refinement, support)
-        ratio = float(enhanced.sum()) / max(float(alpha.sum()), 1)
-        cleanup = "people"
-        if .8 < ratio < 1.2:
-            alpha = enhanced
-        else:
-            print("Large area change: retaining initial silhouette for spill cleanup.")
-            cleanup = "conservative"
-        alpha = finish_people(image, alpha)
+    source_alpha = original.getchannel("A")
+    reduced_alpha = source_alpha.resize(image.size,Image.Resampling.BICUBIC)
+    visible = np.asarray(reduced_alpha)>127
+    existing = (mode=="people" and visible.mean()<.9 and
+                (visible & subject).sum() > .63*visible.sum() and
+                (visible & subject).sum() > .7*subject.sum())
+    if existing and mode=="people":
+        # Reuse transparency for an existing cutout instead of segmenting
+        # its white preview again. Never invent missing RGB pixels.
+        alpha = np.asarray(reduced_alpha,dtype=np.float32)/255
+        prior = alpha.copy()
+        cleanup = "existing"
     else:
-        alpha = object_alpha(base,subject,support,refinement)
-        if subject is not None:
-            cleanup = "instance"
+        if mode != "people" and model_name == "birefnet-portrait":
+            model_name = "birefnet-general"
+        base = predict(image, model_name)
+        portrait = None
+        if mode == "people" and model_name != "birefnet-portrait":
+            try:
+                portrait = predict(image, "birefnet-portrait")
+            except Exception as exc:
+                print("Portrait pass unavailable, using general mask:", type(exc).__name__)
+        cleanup = "general"
+        if mode == "people":
+            alpha = combine(base, subject, support, mode, refinement, portrait)
+            # Subject cleanup is independent of the optional softening setting.
+            enhanced = refine_people(image, alpha, refinement, support)
+            ratio = float(enhanced.sum()) / max(float(alpha.sum()), 1)
+            cleanup = "people"
+            if .8 < ratio < 1.2:
+                alpha = enhanced
+            else:
+                print("Large area change: retaining initial silhouette for spill cleanup.")
+                cleanup = "conservative"
+            alpha = finish_people(image, alpha)
+        else:
+            alpha = object_alpha(base,subject,support,refinement)
+            if subject is not None:
+                cleanup = "instance"
+    if mode=="people":
+        reference = original.resize(image.size,Image.Resampling.LANCZOS).convert("RGB") if existing else image
+        alpha = clear_residue(reference,alpha)
     print(ENGINE, "mode", mode, "cleanup", cleanup, "refinement", refinement, flush=True)
     mask = Image.fromarray(np.uint8(np.rint(alpha*255))).resize(original.size, Image.Resampling.BICUBIC)
     from PIL import ImageChops
-    mask = ImageChops.darker(mask, original.getchannel("A"))
+    if existing:
+        # Apply only the opacity reduction at native resolution.
+        ratio = np.divide(alpha,prior,out=np.ones_like(alpha),where=prior>0)
+        reduction = Image.fromarray(np.uint8(np.rint(ratio*255))).resize(original.size,Image.Resampling.BILINEAR)
+        mask = ImageChops.multiply(source_alpha,reduction)
+    else:
+        mask = ImageChops.darker(mask, source_alpha)
     if not mask.getbbox():
         raise ValueError("No visible subject found.")
     if refinement != "off" and original.size == image.size and original.getchannel("A").getextrema()[0]==255:
@@ -485,7 +587,7 @@ def main():
     if not url:
         raise ValueError("INPUT_IMAGE_URL is missing.")
 
-    print(f"HORJE-V7 subject extraction starting, commit={os.environ.get('GITHUB_SHA','local')[:12]}")
+    print(f"HORJE-V8 subject extraction starting, commit={os.environ.get('GITHUB_SHA','local')[:12]}")
     data = download_input(url)
     image, original = prepare_image(data)
     mode = make_output(image, original, MODEL_MAP[model], refinement)
