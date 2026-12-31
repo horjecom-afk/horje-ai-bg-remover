@@ -39,9 +39,9 @@ concurrency:
 
 jobs:
   remove-background:
-    name: HORJE V8 - ${{ inputs.model }}
+    name: HORJE Core 1 - ${{ inputs.model }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Check out workflow repository
         uses: actions/checkout@v5
@@ -51,21 +51,31 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Verify HORJE V8 script
+      - name: Verify HORJE Core 1 script
         run: |
           python - <<'PYTHON'
           from pathlib import Path
           path = Path(".github/scripts/remove_background.py")
           data = path.read_text(encoding="utf-8-sig")
-          if 'ENGINE = "HORJE-V8"' not in data:
+          if 'ENGINE = "HORJE-CORE-1"' not in data:
               raise SystemExit("Wrong script. Replace .github/scripts/remove_background.py on the same branch as this workflow.")
           compile(data, str(path), "exec")
           PYTHON
-      - name: Install CPU AI dependencies
+      - name: Install core CPU segmentation dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "ultralytics==8.3.70"
+          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "opencv-python-headless<4.12"
+
+      - name: Test core selection and model fallback
+        run: python .github/scripts/remove_background.py --self-test
+
+      - name: Install optional instance detector
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          python -m venv "$RUNNER_TEMP/horje-detector"
+          "$RUNNER_TEMP/horje-detector/bin/python" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/horje-detector/bin/python" -m pip install "ultralytics==8.3.70" "numpy<2" "opencv-python<4.12" "scipy>=1.11,<1.16" "Pillow==11.1.0"
 
       - name: Remove background and extract subjects
         env:
@@ -78,6 +88,7 @@ jobs:
           MKL_NUM_THREADS: '1'
           NUMEXPR_NUM_THREADS: '1'
           YOLO_CONFIG_DIR: /tmp/horje-yolo
+          HORJE_DETECTOR_PYTHON: ${{ runner.temp }}/horje-detector/bin/python
         run: |
           python -u .github/scripts/remove_background.py
           python - <<'PYTHON'
@@ -86,10 +97,10 @@ jobs:
           key = hashlib.sha256(os.environ["REQUEST_ID"].strip().encode()).hexdigest()[:16]
           with Image.open("output/horje-result.png") as im:
               stamp = im.info.get("HORJE","")
-              if not stamp.startswith("HORJE-V8|" + key + "|"):
+              if not stamp.startswith("HORJE-CORE-1|" + key + "|"):
                   raise SystemExit("Wrong engine or request in PNG.")
               im.verify()
-          print("Verified HORJE-V8", " / ".join(stamp.split("|")[2:]))
+          print("Verified HORJE-CORE-1", " / ".join(stamp.split("|")[2:]))
           PYTHON
 
       - name: Upload result artifact
