@@ -78,7 +78,9 @@ def predict(image, name):
 
 def detect(image):
     from ultralytics import YOLO
-    result = YOLO("yolov8s-seg.pt").predict(
+    weights = Path.home() / ".cache" / "horje" / "models" / "yolov8s-seg.pt"
+    weights.parent.mkdir(parents=True, exist_ok=True)
+    result = YOLO(str(weights)).predict(
         source=image, imgsz=1024, conf=.24, iou=.55, device="cpu",
         verbose=False, retina_masks=True, max_det=32)[0]
     if result.masks is None:
