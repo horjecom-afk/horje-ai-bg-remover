@@ -384,7 +384,7 @@ class IsolatedModels:
         self.temp=tempfile.TemporaryDirectory(prefix="horje-")
         self.root=Path(self.temp.name)
         self.src=self.root/"input.png"
-        image.save(self.src)
+        image.save(self.src,compress_level=0)
     def __enter__(self): return self
     def __exit__(self,*args): self.temp.cleanup()
     def run(self,kind,name,timeout):
@@ -418,7 +418,7 @@ def worker(kind,name,source,dest):
         a=predict(im,name) if kind=="mask" else semantic_predict(im,name)
         if not valid_mask(a,(im.height,im.width)):
             raise ValueError("Model produced no usable foreground")
-        Image.fromarray(np.uint8(np.rint(a*255))).save(dest)
+        Image.fromarray(np.uint8(np.rint(a*255))).save(dest,compress_level=0)
     else:
         items=detect(im)
         if items:
@@ -601,7 +601,9 @@ def make_output(image,original,model_name,refinement,requested="auto"):
     metadata=PngImagePlugin.PngInfo()
     tag=hashlib.sha256(os.environ.get("REQUEST_ID","unknown").strip().encode()).hexdigest()[:16]
     metadata.add_text("HORJE","|".join((ENGINE,tag,mode,cleanup,refinement)))
-    original.save(OUT,format="PNG",compress_level=5,pnginfo=metadata)
+    started=time.monotonic()
+    original.save(OUT,format="PNG",compress_level=1,pnginfo=metadata)
+    print(f"Timing lossless PNG export: {time.monotonic()-started:.2f}s",flush=True)
     return mode
 
 def self_test():
@@ -675,16 +677,23 @@ def main():
         raise ValueError("INPUT_IMAGE_URL is missing.")
 
     print(f"HORJE-DIRECT-4 subject extraction starting, commit={os.environ.get('GITHUB_SHA','local')[:12]}")
+    started=time.monotonic()
     data = download_input(url)
     image, original = prepare_image(data)
+    print(f"Timing image download and decode: {time.monotonic()-started:.2f}s",flush=True)
+    started=time.monotonic()
     mode = make_output(image, original, MODEL_MAP[model], refinement, requested)
+    print(f"Timing extraction and export: {time.monotonic()-started:.2f}s",flush=True)
     print(f"Extraction mode: {mode}")
     print(f"Input dimensions: {original.width}x{original.height}")
     print(f"Output: {OUT} ({OUT.stat().st_size} bytes)")
+    expected=ENGINE+"|"+hashlib.sha256(request_id.encode()).hexdigest()[:16]+"|"
     with Image.open(OUT) as check:
-        if check.mode != "RGBA" or check.size != original.size or not check.info.get("HORJE","").startswith(ENGINE+"|"):
+        if check.mode != "RGBA" or check.size != original.size or not check.info.get("HORJE","").startswith(expected):
             raise ValueError("Result verification failed.")
+        stamp=check.info["HORJE"]
         check.verify()
+    print("Verified HORJE-DIRECT-4", " / ".join(stamp.split("|")[2:]))
     print("Completed.")
 
 
