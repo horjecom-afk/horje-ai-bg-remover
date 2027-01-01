@@ -50,7 +50,7 @@ concurrency:
 
 jobs:
   remove-background:
-    name: HORJE Direct 4 - ${{ inputs.model }}
+    name: HORJE Direct 4 Cached - ${{ inputs.model }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -58,6 +58,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Set up Python
+        id: python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -72,21 +73,102 @@ jobs:
               raise SystemExit("Wrong script. Replace .github/scripts/remove_background.py on the same branch as this workflow.")
           compile(data, str(path), "exec")
           PYTHON
-      - name: Install core CPU segmentation dependencies
+      - name: Identify compatible cache environment
+        id: platform
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "opencv-python-headless<4.12"
+          printf 'image=%s\n' "${ImageOS:-ubuntu}" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.model }}" = "birefnet-general-lite" ]; then
+            echo "primary=birefnet-general-lite" >> "$GITHUB_OUTPUT"
+          else
+            echo "primary=birefnet-general" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Cache only installed libraries and public pretrained weights.
+      # Never cache the workspace, output, signed URL, or customer images.
+      - name: Restore core Python environment
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/horje/venvs/core
+          key: horje-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/workflows/remove-background.yml') }}
+
+      - name: Install or reuse core CPU segmentation dependencies
+        run: |
+          CORE="$HOME/.cache/horje/venvs/core"
+          if [ -x "$CORE/bin/python" ] && "$CORE/bin/python" -c 'import rembg, onnxruntime, PIL, numpy, scipy, cv2'; then
+            echo "Core environment reused."
+          else
+            rm -rf "$CORE"
+            python -m venv "$CORE"
+            "$CORE/bin/python" -m pip install --no-cache-dir "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "opencv-python-headless<4.12"
+          fi
+          echo "HORJE_CORE_PYTHON=$CORE/bin/python" >> "$GITHUB_ENV"
 
       - name: Test direct selection, recovery, edges and fallback
-        run: python .github/scripts/remove_background.py --self-test
+        run: '"$HORJE_CORE_PYTHON" .github/scripts/remove_background.py --self-test'
 
-      - name: Install optional instance detector
+      - name: Restore primary BiRefNet weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net/${{ steps.platform.outputs.primary }}.onnx
+          key: horje-rembg-2.0.69-v1-${{ steps.platform.outputs.primary }}
+
+      - name: Restore portrait weights
+        if: inputs.subject_mode == 'auto' || inputs.subject_mode == 'people' || inputs.subject_mode == ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net/birefnet-portrait.onnx
+          key: horje-rembg-2.0.69-v1-birefnet-portrait
+
+      - name: Restore isnet-general-use fallback weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net/isnet-general-use.onnx
+          key: horje-rembg-2.0.69-v1-isnet-general-use
+
+      - name: Restore u2net fallback weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net/u2net.onnx
+          key: horje-rembg-2.0.69-v1-u2net
+
+      - name: Restore u2net_human_seg fallback weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net/u2net_human_seg.onnx
+          key: horje-rembg-2.0.69-v1-u2net_human_seg
+
+      - name: Restore optional detector environment
+        if: inputs.subject_mode != 'product' && inputs.subject_mode != 'all'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/horje/venvs/detector
+          key: horje-detector-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/workflows/remove-background.yml') }}
+
+      - name: Install or reuse optional instance detector
+        if: inputs.subject_mode != 'product' && inputs.subject_mode != 'all'
         continue-on-error: true
         timeout-minutes: 5
         run: |
-          python -m venv "$RUNNER_TEMP/horje-detector"
-          "$RUNNER_TEMP/horje-detector/bin/python" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          "$RUNNER_TEMP/horje-detector/bin/python" -m pip install "ultralytics==8.3.70" "numpy<2" "opencv-python<4.12" "scipy>=1.11,<1.16" "Pillow==11.1.0"
+          DETECTOR="$HOME/.cache/horje/venvs/detector"
+          if [ -x "$DETECTOR/bin/python" ] && "$DETECTOR/bin/python" -c 'import torch, torchvision, ultralytics'; then
+            echo "Detector environment reused."
+          else
+            rm -rf "$DETECTOR"
+            trap 'rm -rf "$DETECTOR"' ERR
+            python -m venv "$DETECTOR"
+            "$DETECTOR/bin/python" -m pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+            "$DETECTOR/bin/python" -m pip install --no-cache-dir "ultralytics==8.3.70" "numpy<2" "opencv-python<4.12" "scipy>=1.11,<1.16" "Pillow==11.1.0"
+            "$DETECTOR/bin/python" -c 'import torch, torchvision, ultralytics'
+            trap - ERR
+          fi
+          echo "HORJE_DETECTOR_PYTHON=$DETECTOR/bin/python" >> "$GITHUB_ENV"
+
+      - name: Restore YOLO detector weights
+        if: inputs.subject_mode != 'product' && inputs.subject_mode != 'all'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/horje/models/yolov8s-seg.pt
+          key: horje-yolov8s-seg-v1
 
       - name: Remove background and extract subjects
         env:
@@ -100,10 +182,9 @@ jobs:
           MKL_NUM_THREADS: '1'
           NUMEXPR_NUM_THREADS: '1'
           YOLO_CONFIG_DIR: /tmp/horje-yolo
-          HORJE_DETECTOR_PYTHON: ${{ runner.temp }}/horje-detector/bin/python
         run: |
-          python -u .github/scripts/remove_background.py
-          python - <<'PYTHON'
+          "$HORJE_CORE_PYTHON" -u .github/scripts/remove_background.py
+          "$HORJE_CORE_PYTHON" - <<'PYTHON'
           import hashlib, os
           from PIL import Image
           key = hashlib.sha256(os.environ["REQUEST_ID"].strip().encode()).hexdigest()[:16]
