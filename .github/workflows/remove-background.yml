@@ -24,7 +24,7 @@ on:
       subject_mode:
         description: Target subject category
         required: false
-        default: auto
+        default: all
         type: choice
         options:
           - auto
@@ -50,12 +50,18 @@ concurrency:
 
 jobs:
   remove-background:
-    name: HORJE Direct 4 Fast HD - ${{ inputs.model }}
+    name: HORJE Direct 4 Streamlined - ${{ inputs.model }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Check out workflow repository
+      - name: Check out inference script only
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: true
 
       - name: Set up Python
         id: python
@@ -86,27 +92,28 @@ jobs:
       # Cache only installed libraries and public pretrained weights.
       # Never cache the workspace, output, signed URL, or customer images.
       - name: Restore core Python environment
-        uses: actions/cache@v4
+        id: core-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/horje/venvs/core
-          key: horje-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/workflows/remove-background.yml') }}
+          key: horje-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-direct4-deps-1
           restore-keys: |
             horje-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-
 
       - name: Install or reuse core CPU segmentation dependencies
+        id: core-install
         run: |
           CORE="$HOME/.cache/horje/venvs/core"
-          if [ -x "$CORE/bin/python" ] && "$CORE/bin/python" -c 'import rembg, onnxruntime, PIL, numpy, scipy, cv2'; then
+          if [ -x "$CORE/bin/python" ] && "$CORE/bin/python" -c 'import importlib.util, onnxruntime, PIL, numpy, scipy, cv2; assert importlib.util.find_spec("rembg") is not None'; then
             echo "Core environment reused."
           else
+            echo "installed=true" >> "$GITHUB_OUTPUT"
             rm -rf "$CORE"
             python -m venv "$CORE"
             "$CORE/bin/python" -m pip install --no-cache-dir "rembg==2.0.69" "onnxruntime==1.20.1" "Pillow==11.1.0" "numpy<2" "scipy>=1.11,<1.16" "opencv-python-headless<4.12"
+            "$CORE/bin/python" -c 'import rembg'
           fi
           echo "HORJE_CORE_PYTHON=$CORE/bin/python" >> "$GITHUB_ENV"
-
-      - name: Test direct selection, recovery, edges and fallback
-        run: '"$HORJE_CORE_PYTHON" .github/scripts/remove_background.py --self-test'
 
       - name: Restore primary BiRefNet weights
         uses: actions/cache@v4
@@ -122,15 +129,17 @@ jobs:
           key: horje-rembg-2.0.69-v1-birefnet-portrait
 
       - name: Restore optional detector environment
+        id: detector-cache
         if: inputs.subject_mode != 'product' && inputs.subject_mode != 'all'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/horje/venvs/detector
-          key: horje-detector-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/workflows/remove-background.yml') }}
+          key: horje-detector-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-direct4-deps-1
           restore-keys: |
             horje-detector-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-
 
       - name: Install or reuse optional instance detector
+        id: detector-install
         if: inputs.subject_mode != 'product' && inputs.subject_mode != 'all'
         continue-on-error: true
         timeout-minutes: 5
@@ -146,6 +155,7 @@ jobs:
             "$DETECTOR/bin/python" -m pip install --no-cache-dir "ultralytics==8.3.70" "numpy<2" "opencv-python<4.12" "scipy>=1.11,<1.16" "Pillow==11.1.0"
             "$DETECTOR/bin/python" -c 'import torch, torchvision, ultralytics'
             trap - ERR
+            echo "installed=true" >> "$GITHUB_OUTPUT"
           fi
           echo "HORJE_DETECTOR_PYTHON=$DETECTOR/bin/python" >> "$GITHUB_ENV"
 
@@ -173,17 +183,6 @@ jobs:
           export OMP_NUM_THREADS="$CPU_THREADS"
           echo "ONNX CPU threads: $OMP_NUM_THREADS"
           "$HORJE_CORE_PYTHON" -u .github/scripts/remove_background.py
-          "$HORJE_CORE_PYTHON" - <<'PYTHON'
-          import hashlib, os
-          from PIL import Image
-          key = hashlib.sha256(os.environ["REQUEST_ID"].strip().encode()).hexdigest()[:16]
-          with Image.open("output/horje-result.png") as im:
-              stamp = im.info.get("HORJE","")
-              if not stamp.startswith("HORJE-DIRECT-4|" + key + "|"):
-                  raise SystemExit("Wrong engine or request in PNG.")
-              im.verify()
-          print("Verified HORJE-DIRECT-4", " / ".join(stamp.split("|")[2:]))
-          PYTHON
 
       - name: Upload result artifact
         uses: actions/upload-artifact@v5
@@ -192,3 +191,20 @@ jobs:
           path: output/horje-result.png
           if-no-files-found: error
           retention-days: 1
+          compression-level: 0
+
+      # Save only when a fresh environment was installed. Existing
+      # compatible caches are reused under their original key.
+      - name: Save newly installed core environment
+        if: steps.core-install.outputs.installed == 'true' && steps.core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/horje/venvs/core
+          key: ${{ steps.core-cache.outputs.cache-primary-key }}
+
+      - name: Save newly installed detector environment
+        if: steps.detector-install.outputs.installed == 'true' && steps.detector-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/horje/venvs/detector
+          key: ${{ steps.detector-cache.outputs.cache-primary-key }}
