@@ -71,8 +71,12 @@ def prepare_image(data):
 
 def predict(image, name):
     from rembg import remove, new_session
+    started=time.monotonic()
     session = new_session(name, providers=["CPUExecutionProvider"])
+    print(f"Timing {name} session: {time.monotonic()-started:.2f}s",flush=True)
+    started=time.monotonic()
     mask = remove(image, session=session, only_mask=True, post_process_mask=False)
+    print(f"Timing {name} inference: {time.monotonic()-started:.2f}s",flush=True)
     return np.asarray(mask.convert("L").resize(image.size), dtype=np.float32) / 255
 
 
@@ -495,6 +499,9 @@ def extract(image,source_alpha,model_name,refinement,models,reference=None,reque
     # General segmentation preserves accessories, animal fur and product
     # geometry. Other masks are alternatives, not votes that erase it.
     general=infer(primary)
+    if general is None and primary=="birefnet-general-lite":
+        print("Lite failed or produced an invalid mask; trying General.",flush=True)
+        general=infer("birefnet-general")
     if general is None:general=infer("isnet-general-use",140)
     if general is None:general=infer("u2net",115)
     items=[] if requested in {"all","product"} else (models.run("detect","yolov8s-seg",110) or [])
@@ -636,6 +643,19 @@ def self_test():
     try:extract(image,source,"birefnet-general","fine",Fake({},[]))
     except RuntimeError:pass
     else:raise AssertionError("Failed models must fail clearly")
+    class Traced(Fake):
+        def __init__(self,masks):
+            super().__init__(masks,[])
+            self.trace=[]
+        def run(self,kind,name,timeout):
+            self.trace.append(name)
+            return super().run(kind,name,timeout)
+    fast=Traced({"birefnet-general-lite":f(product),"birefnet-general":f(person)})
+    a,_,_=extract(image,source,"birefnet-general-lite","fine",fast,requested="all")
+    assert fast.trace==["birefnet-general-lite"] and a[50,70]>.95
+    failed=Traced({"birefnet-general":f(product)})
+    a,_,_=extract(image,source,"birefnet-general-lite","fine",failed,requested="all")
+    assert failed.trace==["birefnet-general-lite","birefnet-general"] and a[50,70]>.95
     print(ENGINE,"self-test passed",flush=True)
 
 def main():
