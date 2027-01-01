@@ -50,7 +50,7 @@ concurrency:
 
 jobs:
   remove-background:
-    name: HORJE Direct 4 Cached - ${{ inputs.model }}
+    name: HORJE Direct 4 Fast HD - ${{ inputs.model }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -90,6 +90,8 @@ jobs:
         with:
           path: ~/.cache/horje/venvs/core
           key: horje-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/workflows/remove-background.yml') }}
+          restore-keys: |
+            horje-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-
 
       - name: Install or reuse core CPU segmentation dependencies
         run: |
@@ -119,30 +121,14 @@ jobs:
           path: ~/.u2net/birefnet-portrait.onnx
           key: horje-rembg-2.0.69-v1-birefnet-portrait
 
-      - name: Restore isnet-general-use fallback weights
-        uses: actions/cache@v4
-        with:
-          path: ~/.u2net/isnet-general-use.onnx
-          key: horje-rembg-2.0.69-v1-isnet-general-use
-
-      - name: Restore u2net fallback weights
-        uses: actions/cache@v4
-        with:
-          path: ~/.u2net/u2net.onnx
-          key: horje-rembg-2.0.69-v1-u2net
-
-      - name: Restore u2net_human_seg fallback weights
-        uses: actions/cache@v4
-        with:
-          path: ~/.u2net/u2net_human_seg.onnx
-          key: horje-rembg-2.0.69-v1-u2net_human_seg
-
       - name: Restore optional detector environment
         if: inputs.subject_mode != 'product' && inputs.subject_mode != 'all'
         uses: actions/cache@v4
         with:
           path: ~/.cache/horje/venvs/detector
           key: horje-detector-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/workflows/remove-background.yml') }}
+          restore-keys: |
+            horje-detector-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-${{ steps.python.outputs.python-version }}-
 
       - name: Install or reuse optional instance detector
         if: inputs.subject_mode != 'product' && inputs.subject_mode != 'all'
@@ -177,12 +163,15 @@ jobs:
           MODEL_NAME: ${{ inputs.model }}
           REFINEMENT: ${{ inputs.refinement }}
           SUBJECT_MODE: ${{ inputs.subject_mode }}
-          OMP_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
           NUMEXPR_NUM_THREADS: '1'
           YOLO_CONFIG_DIR: /tmp/horje-yolo
         run: |
+          CPU_THREADS=$(nproc)
+          if [ "$CPU_THREADS" -gt 4 ]; then CPU_THREADS=4; fi
+          export OMP_NUM_THREADS="$CPU_THREADS"
+          echo "ONNX CPU threads: $OMP_NUM_THREADS"
           "$HORJE_CORE_PYTHON" -u .github/scripts/remove_background.py
           "$HORJE_CORE_PYTHON" - <<'PYTHON'
           import hashlib, os
